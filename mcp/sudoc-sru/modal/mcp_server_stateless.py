@@ -183,6 +183,26 @@ def make_mcp_server():
         s = re.sub(r"\s*\+\s*", " ", s)
         return urllib.parse.quote(s, safe="*")
 
+    _PHRASE_CLAUSE = re.compile(
+        r'(?<![\w.])((?:pica\.)?(' + "|".join(sorted(PHRASE_INDEXES)) + r'))\s*=\s*'
+        r'(?!["\s])(.+?)(?=\s+(?:and|or|not)\s|\s*\)|$)', re.I)
+
+    def _quote_phrases(q: str) -> str:
+        """
+        Un index phrase (vma, org, tco…) compare la valeur à la vedette entière : sans
+        guillemets, « vma=intelligence artificielle » ne trouve rien, alors que
+        « vma="intelligence artificielle*" » trouve la vedette et ses subdivisions.
+        Les valeurs de plusieurs mots sont donc mises entre guillemets et tronquées.
+        """
+        def fix(m: re.Match) -> str:
+            value = m.group(3).strip()
+            # per sans virgule (« bloch isabelle ») : l'ordre nom/prénom est inconnu,
+            # l'indice de zéro résultat propose « nom,prénom » ou aut=.
+            if " " not in value or (m.group(2).lower() == "per" and "," not in value):
+                return m.group(0)
+            return f'{m.group(1)}="{value.rstrip("*")}*"'
+        return _PHRASE_CLAUSE.sub(fix, q)
+
     def _build_query(
         query: str,
         *,
@@ -224,6 +244,12 @@ def make_mcp_server():
         if normalized != q:
             q = normalized
             notes.append("Index per : espace après la virgule retiré (forme du catalogue « nom,prénom »).")
+
+        quoted = _quote_phrases(q)
+        if quoted != q:
+            q = quoted
+            notes.append("Index phrase : valeur de plusieurs mots mise entre guillemets et tronquée "
+                         "(sans guillemets le Sudoc ne trouve rien ou presque) : " + q)
 
         limitations: list[str] = []
         if doc_type:
@@ -471,6 +497,16 @@ def make_mcp_server():
         # Le Sudoc marque les articles non classants par des caractères NSB/NSE.
         return re.sub(r"[\x88\x89\x98\x9c]", "", s).strip(" /:;,.")
 
+    def _clean_title(s: str) -> str:
+        """
+        Titres hérités de conversions anciennes : « @ » marque le début du tri
+        (« L'@́etranger ») et le diacritique précède sa lettre, à la manière MARC-8.
+        """
+        s = _clean(s).replace("@", "")
+        s = unicodedata.normalize("NFC", s)
+        s = re.sub(r"(?<![^\W\d_])([\u0300-\u036f]+)([^\W\d_])", r"\2\1", s)
+        return unicodedata.normalize("NFC", s)
+
     def _dedupe(items: list) -> list:
         seen, out = set(), []
         for x in items:
@@ -484,13 +520,13 @@ def make_mcp_server():
         df = (r.dfs("200") or [None])[0]
         if df is None:
             return None
-        parts = [_clean(v) for v in _sub(df, "a")]
+        parts = [_clean_title(v) for v in _sub(df, "a")]
         title = " ; ".join(p for p in parts if p)
         for sub in _sub(df, "e"):
-            title += f" : {_clean(sub)}"
+            title += f" : {_clean_title(sub)}"
         for code in ("h", "i"):          # numéro et titre de partie (volumes)
             for v in _sub(df, code):
-                title += f". {_clean(v)}"
+                title += f". {_clean_title(v)}"
         return title or None
 
     def _publication(r: _Rec) -> tuple[str | None, str | None, str | None]:
@@ -842,8 +878,9 @@ def make_mcp_server():
         lyon`), edi (éditeur), col (collection), fgr (forme/genre, ex. `fgr=actes congres`),
         mee (MeSH anglais), fir (financement), rec (récompense). Identifiants : ppn, isb,
         isn, doi, nnt, ocn, num, sou. Exemplaires : rbc (RCR de bibliothèque), pcp, rpc,
-        bqt, cot (cote, phrase). Un index phrase (tco, tab, per, org, vma, cot) exige la
-        forme exacte du catalogue : tronquer ou vérifier avec scan_index. Un terme égal à
+        bqt, cot (cote, phrase). Un index phrase (tco, tab, per, org, vma, cot) compare
+        à la vedette entière : écrire `vma="intelligence artificielle*"` (une valeur de
+        plusieurs mots sans guillemets y est convertie) ou vérifier avec scan_index. Un terme égal à
         une clé d'index s'écrit entre guillemets : `mti="col" and galibier`.
 
         Args:
@@ -1140,10 +1177,14 @@ def make_mcp_server():
                              error=f"Index inconnu : '{index_key}'. Index valides : {', '.join(INDEXES)}.")
         if not (term or "").strip():
             return _envelope("scan_index", index=key, error="Terme de départ vide.")
+        start = term.strip()
+        if " " in start and not start.startswith('"'):
+            # Sans guillemets, le scan part du premier mot seulement.
+            start = f'"{start}"'
         n = max(1, min(int(maximum_terms), MAX_SCAN))
         pos = max(1, min(int(response_position), n))
         url = (f"{SRU_BASE_URL}?operation=scan&version=1.1"
-               f"&scanClause={_encode(f'{key}={term.strip()}')}"
+               f"&scanClause={_encode(f'{key}={start}')}"
                f"&responsePosition={pos}&maximumTerms={n}")
         try:
             root = _get_xml(url, trace)
