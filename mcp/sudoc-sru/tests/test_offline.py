@@ -169,6 +169,28 @@ def test_diagnostic_zero_of_the_guide_is_ignored(srv, replay):
     assert out["error"] is None and out["total_found"] == 65
 
 
+def test_diagnostic_61_with_zero_hits_is_an_empty_result(srv, replay):
+    # Réponse réelle du Sudoc pour une requête sans notice.
+    replay(sru(0, diag='<diag:diagnostics><diag:diagnostic><diag:uri>info:srw/diagnostic/1/61'
+                      '</diag:uri><diag:details>Number of hits: 0. First record: 1</diag:details>'
+                      '<diag:message>First record position out of range</diag:message>'
+                      '</diag:diagnostic></diag:diagnostics>'))
+    out = srv.search_sudoc("per=bloch isabelle")
+    assert out["error"] is None and out["total_found"] == 0
+    assert "per=bloch,isabelle" in out["hint"] and "aut=bloch isabelle" in out["hint"]
+    assert srv.count_records("mti=zzqxwv")["error"] is None
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("per=Bloch, Isabelle", "per=Bloch,Isabelle"),
+    ('per="bloch, isabelle" and mti=image', 'per="bloch,isabelle" and mti=image'),
+    ("aut=bloch, isabelle", "aut=bloch, isabelle"),
+])
+def test_per_comma_normalized(srv, query, expected):
+    full, err, _ = srv._build_query(query)
+    assert err is None and full == expected
+
+
 def test_zero_results_hint(srv, replay):
     replay(sru(0))
     out = srv.search_sudoc('vma="Bibliothèques numériques" and mti=a b c d', doc_type="y")

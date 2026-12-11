@@ -218,6 +218,13 @@ def make_mcp_server():
             return None, ("Une requête ne peut pas contenir que des limitations (tdo, lan, lai, "
                           "pay, pai, apu) : ajoutez au moins un index, par ex. tou=… ."), notes
 
+        # L'index per range les noms sous la forme « nom,prénom » sans espace après la
+        # virgule : « per=Bloch, Isabelle » ne trouve rien, « per=bloch,isabelle » trouve.
+        normalized = re.sub(r'(\bper\s*=\s*"?[^",=]*?)\s*,\s+', r"\1,", q, flags=re.I)
+        if normalized != q:
+            q = normalized
+            notes.append("Index per : espace après la virgule retiré (forme du catalogue « nom,prénom »).")
+
         limitations: list[str] = []
         if doc_type:
             code = doc_type.strip().lower()
@@ -345,6 +352,9 @@ def make_mcp_server():
         except ET.ParseError as e:
             raise SruError(f"Réponse SRU illisible (XML invalide) : {e}") from e
         diags = _diagnostics(root)
+        # Sans aucune notice, le Sudoc renvoie le diagnostic 61 (« First record position
+        # out of range ») : c'est un résultat vide, pas une requête refusée.
+        diags = [d for d in diags if not re.match(r"diagnostic 61\b", d)]
         if diags and _total(root) == 0:
             raise SruError("Le Sudoc a refusé la requête : " + " ; ".join(diags))
         return root
@@ -714,6 +724,11 @@ def make_mcp_server():
         if _strip_accents(query) != query:
             tips.append(f"retirer les accents (sans accent, le Sudoc trouve les deux formes) : "
                         f"{_strip_accents(query)}")
+        m = re.search(r'\bper\s*=\s*"?([^",=]+?)"?(?=\s+(?:and|or|not)\b|$)', query, re.I)
+        if m and "," not in m.group(1) and " " in m.group(1).strip():
+            name = m.group(1).strip()
+            tips.append(f"`per` attend « nom,prénom » sans espace après la virgule (ex. "
+                        f"`per=bloch,isabelle`), ou utiliser l'index mot : `aut={name}`")
         for key in dict.fromkeys(_index_keys(query)):
             if key in PHRASE_INDEXES:
                 tips.append(f"`{key}` est un index phrase qui exige la forme exacte : tronquer "
@@ -1107,8 +1122,8 @@ def make_mcp_server():
 
         Sert surtout aux index phrase (per, org, vma, tco, tab, cot), qui n'acceptent
         que la forme exacte du catalogue : scanner `per` avec "bourdieu" montre les
-        formes "bourdieu, pierre…" à réutiliser telles quelles (`per="bourdieu, pierre"`)
-        ou tronquées. Sert aussi à comprendre un zéro résultat (orthographe, variantes).
+        formes "bourdieu,pierre…" à réutiliser telles quelles (`per=bourdieu,pierre`)
+        ou tronquées (`per=bourdieu,p*`). Sert aussi à comprendre un zéro résultat (orthographe, variantes).
         Un seul index par appel, sans opérateur ni limitation.
 
         Args:
