@@ -1237,6 +1237,34 @@ def scan_index(
 # ══════════════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
+    # Clé d'API optionnelle (variable d'environnement MCP_API_KEY) : chaque requête
+    # HTTP doit alors porter `Authorization: Bearer <clé>` ou `X-API-Key: <clé>`,
+    # sinon 401. Défini sous ce `if`, pour rester hors des copies générées
+    # (démo Gradio, Modal) par scripts/sync_copies.py.
+    import hmac
+
+    class ApiKeyMiddleware:
+        """Middleware ASGI : refuse toute requête HTTP sans la bonne clé."""
+
+        def __init__(self, app, key: str):
+            self.app, self.key = app, key.encode()
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http":
+                return await self.app(scope, receive, send)
+            headers = dict(scope.get("headers") or [])
+            auth = headers.get(b"authorization", b"")
+            given = (auth[7:].strip() if auth[:7].lower() == b"bearer "
+                     else headers.get(b"x-api-key", b"").strip())
+            if given and hmac.compare_digest(given, self.key):
+                return await self.app(scope, receive, send)
+            body = b'{"error": "missing or invalid API key: send Authorization: Bearer <key>"}'
+            await send({"type": "http.response.start", "status": 401, "headers": [
+                (b"content-type", b"application/json"),
+                (b"www-authenticate", b'Bearer realm="mcp"'),
+                (b"content-length", str(len(body)).encode())]})
+            await send({"type": "http.response.body", "body": body})
+
     if args.transport == "stdio":
         # Lancement par un client desktop/IDE via stdin/stdout.
         # host/port sans effet dans ce mode.
@@ -1247,9 +1275,13 @@ if __name__ == "__main__":
         # derrière un load balancer ou avec plusieurs workers uvicorn. Désactivé
         # par défaut — un processus unique est moins coûteux avec état, et les
         # clients stdio ne passent jamais par cette branche.
+        from starlette.middleware import Middleware
+
+        api_key = os.environ.get("MCP_API_KEY", "").strip()
         mcp.run(
             transport=args.transport,
             host=args.host,
             port=args.port,
             stateless_http=args.stateless,
+            middleware=[Middleware(ApiKeyMiddleware, key=api_key)] if api_key else None,
         )
