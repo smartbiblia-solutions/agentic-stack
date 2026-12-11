@@ -1,0 +1,30 @@
+<record>
+  <leader>     cam0 22        450 </leader>
+  <controlfield tag="001">12345678X</controlfield>
+  <datafield tag="010" ind1=" " ind2=" "><subfield code="a">978-2-07-036024-5</subfield></datafield>
+  <datafield tag="010" ind1=" " ind2=" "><subfield code="a">2-07-036024-8</subfield></datafield>
+  <datafield tag="017" ind1="7" ind2="0"><subfield code="a">10.1234/abc</subfield><subfield code="2">DOI</subfield></datafield>
+  <datafield tag="029" ind1=" " ind2=" "><subfield code="a">FR</subfield><subfield code="b">2020COAZ4012</subfield></datafield>
+  <datafield tag="100" ind1=" " ind2=" "><subfield code="a">20201010d2020    k  y0frey0103    ba</subfield></datafield>
+  <datafield tag="101" ind1="0" ind2=" "><subfield code="a">fre</subfield></datafield>
+  <datafield tag="200" ind1="1" ind2=" "><subfield code="a">Les bibliothèques numériques</subfield><subfield code="e">enjeux et usages</subfield><subfield code="f">Jean Dupont</subfield></datafield>
+  <datafield tag="214" ind1=" " ind2="0"><subfield code="a">Sophia Antipolis</subfield></datafield>
+  <datafield tag="214" ind1=" " ind2="1"><subfield code="a">Nice</subfield><subfield code="c">Université Côte d'Azur</subfield><subfield code="d">2020</subfield></datafield>
+  <datafield tag="215" ind1=" " ind2=" "><subfield code="a">1 vol. (245 p.)</subfield></datafield>
+  <datafield tag="300" ind1=" " ind2=" "><subfield code="a">Titre provenant de l'écran-titre</subfield></datafield>
+  <datafield tag="328" ind1=" " ind2="0"><subfield code="b">Thèse de doctorat</subfield><subfield code="c">Informatique</subfield><subfield code="e">Université Côte d'Azur</subfield><subfield code="d">2020</subfield></datafield>
+  <datafield tag="330" ind1=" " ind2=" "><subfield code="a">ABSTRACT_FR</subfield></datafield>
+  <datafield tag="330" ind1=" " ind2=" "><subfield code="a">This thesis studies digital libraries.</subfield></datafield>
+  <datafield tag="541" ind1="1" ind2=" "><subfield code="a">Digital libraries</subfield><subfield code="e">issues and uses</subfield><subfield code="z">eng</subfield></datafield>
+  <datafield tag="606" ind1=" " ind2=" "><subfield code="3">027226891</subfield><subfield code="a">Bibliothèques virtuelles</subfield><subfield code="x">Thèses et écrits académiques</subfield><subfield code="2">rameau</subfield></datafield>
+  <datafield tag="610" ind1="0" ind2=" "><subfield code="a">Numérisation</subfield></datafield>
+  <datafield tag="610" ind1="0" ind2=" "><subfield code="a">Digitization</subfield></datafield>
+  <datafield tag="676" ind1=" " ind2=" "><subfield code="a">025.04</subfield><subfield code="v">23</subfield></datafield>
+  <datafield tag="686" ind1=" " ind2=" "><subfield code="a">004</subfield><subfield code="2">TEF</subfield></datafield>
+  <datafield tag="700" ind1=" " ind2="1"><subfield code="3">123456789</subfield><subfield code="a">Dupont</subfield><subfield code="b">Jean</subfield><subfield code="4">070</subfield></datafield>
+  <datafield tag="701" ind1=" " ind2="1"><subfield code="3">087273934</subfield><subfield code="a">Precioso</subfield><subfield code="b">Frédéric</subfield><subfield code="4">727</subfield></datafield>
+  <datafield tag="701" ind1=" " ind2="1"><subfield code="a">Martin</subfield><subfield code="b">Anne</subfield><subfield code="4">958</subfield></datafield>
+  <datafield tag="712" ind1="0" ind2="2"><subfield code="3">19094950X</subfield><subfield code="a">Université Côte d'Azur</subfield><subfield code="4">295</subfield></datafield>
+  <datafield tag="712" ind1="0" ind2="2"><subfield code="a">École doctorale STIC</subfield><subfield code="b">Sophia Antipolis</subfield><subfield code="4">996</subfield></datafield>
+  <datafield tag="856" ind1="4" ind2=" "><subfield code="u">https://theses.hal.science/tel-0000001</subfield></datafield>
+</record>

@@ -12,29 +12,48 @@ short_description: Search the French union catalogue through the sudoc-sru MCP t
 
 # Sudoc MCP demo
 
-A standalone Gradio demo of the
+A Gradio demo of the
 [`sudoc-sru`](https://github.com/smartbiblia-solutions/agentic-stack/tree/main/mcp/sudoc-sru)
-MCP server: search the French union catalogue (Sudoc) over the Abes SRU service,
-fetch records by PPN or ISBN, count a corpus, and browse an index alphabetically.
+MCP server: search the French union catalogue (Sudoc) over the Abes SRU service
+— filters, sort, edition grouping, paging — fetch full records by PPN or ISBN,
+count a corpus, list the libraries that hold a document, and browse an index for
+the exact form of a name or subject heading.
 
-The **canonical MCP endpoint is `mcp_server.py`** one folder up, with the
-complete SRU index reference in its docstrings and no tightened result limit.
-This app exposes the same five tools at `/gradio_api/mcp/`; that endpoint is
-demo-grade and secondary. Set `GRADIO_MCP_SERVER=false` wherever the real server
-is reachable, so clients cannot bind to the wrong one.
+The tools **are** the canonical server's: `sudoc_core.py` is generated from
+`../mcp_server.py` by `../scripts/sync_copies.py` (this folder is pushed to the
+Space alone, so the app cannot import the server) and `app.py` only adds the
+Gradio layer. The canonical MCP endpoint remains `mcp_server.py`; the demo's
+endpoint at `/gradio_api/mcp/` is demo-grade. Set `GRADIO_MCP_SERVER=false`
+wherever the real server is reachable, so clients cannot bind to the wrong one.
 
 | Tool | What it does |
 |---|---|
-| `search_sudoc` | SRU search with optional TDO and year limitations |
-| `lookup_by_ppn` | One record by its Sudoc identifier |
-| `lookup_by_isbn` | The records carrying an ISBN-10 or ISBN-13 |
-| `count_records` | How many records a query matches, fetching none |
+| `search_sudoc` | `index=term` query with document type, language, country and year filters, sort (relevance, date…), edition grouping, paging with `start` |
+| `lookup_by_ppn` | Full records by PPN: whole abstract, roles and IdRef PPNs, thesis note, notes |
+| `lookup_by_isbn` | The records of an ISBN, searched as ISBN-10 and ISBN-13 |
+| `count_records` | How many records a query matches, with the same filters |
+| `get_holdings` | The libraries (name, RCR) holding a document |
 | `scan_index` | Alphabetical browse of an index, with per-term counts |
 
 ## Deliberate narrowings
 
-Two deliberate narrowings, both documented in the tool docstrings: `max_results`
-is clamped to 10 instead of 100, and `scan_index`'s `maximum_terms` to 50.
+- `max_results` is capped at 10, and `lookup_by_ppn` / `get_holdings` take at
+  most 10 PPNs — the tool descriptions say so.
+- `ppn` is a plain string (one PPN, or several separated by commas) rather than
+  `str | list[str]`, which Gradio's MCP schema renders poorly.
+- Gradio's MCP endpoint has no server-level `instructions`; the workflow hints
+  of the canonical server live in each tool description instead.
+
+## Change it
+
+Tool behaviour belongs to `../mcp_server.py`. Change it there, then:
+
+```bash
+python3 mcp/sudoc-sru/scripts/sync_copies.py   # rewrites demo/sudoc_core.py and modal/
+```
+
+Never edit `sudoc_core.py` by hand. `app.py` holds only the wrappers, the
+Markdown renderers and the UI.
 
 ## Run it
 
@@ -48,13 +67,6 @@ What it exposes over MCP:
 ```bash
 curl -s localhost:7860/gradio_api/mcp/schema | python3 -m json.tool
 ```
-
-## Query syntax, in one paragraph
-
-Write `index=term` and let the app encode it: `mti=jardins and japonais`,
-`aut=lagerlof`, `tou="ocre jaune"`. Indexes worth knowing: `mti` (title), `aut`
-(author), `tou` (everything), `sou` (subject), `nth` (thesis subject), `ppn`.
-Booleans are `and` / `or` / `not`, truncation is a trailing `*`.
 
 ## Configuration
 

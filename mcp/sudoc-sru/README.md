@@ -13,11 +13,26 @@ resources, with holdings from all French universities.
 
 | Tool | Purpose |
 |---|---|
-| `search_sudoc` | Full-text and index-based search with filters on document type, language, country, and publication date. Supports all Sudoc SRU indexes (title, author, RAMEAU subject, PPN, NNT, ISBN, etc.). Handles pagination automatically. |
-| `lookup_by_ppn` | Fetch a single record by its PPN (Pica Production Number — the Sudoc unique identifier). |
-| `lookup_by_isbn` | Fetch records matching an ISBN-10 or ISBN-13 (hyphens optional). |
-| `count_records` | Count results for a query without fetching records — useful for corpus sizing or query validation. |
-| `scan_index` | Browse an index alphabetically from a given term — useful for discovering normalised forms before writing a precise query. |
+| `search_sudoc` | Index-based search (title, abstract, RAMEAU subject, author, thesis note, identifiers…) with filters on document type, language, country and publication years. Sort by relevance, date, title or author; optional grouping of the editions of one work. Pages of up to 50 compact records; `next_start` gives the next page. |
+| `lookup_by_ppn` | Full record(s) by PPN (Pica Production Number — the Sudoc record identifier), up to 50 PPNs per call: whole abstract, notes, physical description. |
+| `lookup_by_isbn` | Records for an ISBN, searched under both its ISBN-10 and ISBN-13 forms (hyphens optional). |
+| `count_records` | Count results for a query, with the same filters as `search_sudoc` — to size a corpus or calibrate a query before reading it. |
+| `get_holdings` | Libraries holding a document (short name and RCR), by PPN, through the Abes `multiwhere` service. |
+| `scan_index` | Browse an index alphabetically from a given term, with record counts — to find the exact form a phrase index (`per`, `org`, `vma`…) requires. |
+
+Each record is compact — empty fields are omitted — and carries: `ppn`, `url`,
+`doc_type` (thèse, livre, livre électronique, périodique, article…), `title`,
+`other_titles` (parallel or translated titles), `authors`, `contributors` (with
+their role, e.g. *directeur de thèse*) and `organizations` (e.g. *établissement de
+soutenance*), each with its IdRef PPN (`idref`); `year`, `publisher`, `place`,
+`language`, `isbn`, `issn`, `doi`; for a thesis `nnt`, `theses_fr_url` and `thesis`
+(type, discipline, institution, year); `abstract` (cut at 600 characters in a
+search, whole in `lookup_by_ppn`), `subjects` (RAMEAU headings), `keywords`,
+`classification` (Dewey…), `urls`.
+
+A malformed query is reported in `error` with the SRU diagnostic, not passed off
+as an empty result; a query that finds nothing comes back with `error: null` and a
+`hint` listing concrete ways to widen it.
 
 The server is a single self-contained file, `mcp_server.py`, with inline
 [PEP 723](https://peps.python.org/pep-0723/) dependencies (`fastmcp`, `httpx`)
@@ -25,7 +40,12 @@ that [`uv`](https://docs.astral.sh/uv/) installs automatically on first run.
 
 > **SRU encoding note.** The Sudoc SRU protocol requires `=` inside a query
 > to be encoded as `%3D`. This server handles that automatically — write queries
-> in natural syntax (`mti=jardins`); encoding is applied transparently.
+> in natural syntax (`mti=jardins`); the whole query is percent-encoded before it
+> is sent. A query without any index key is searched in all words (`tou=`).
+>
+> **Coverage note.** The Sudoc holds books, theses, serials and electronic
+> resources, but very few articles: pair it with an article database in a
+> literature review.
 
 ---
 
@@ -39,7 +59,10 @@ Once the server is connected, these are the kinds of request it answers:
 - *"Is there a Sudoc record for ISBN 978-2-07-036822-8?"* → `lookup_by_isbn`
 - *"How many theses match this query? Don't fetch them, I only need the size of the corpus."* → `count_records`
 - *"I'm not sure how this author's name is normalised — browse the author index around 'Peroni'."* → `scan_index`, then `search_sudoc` with the exact heading
-- *"List the theses (NNT) defended on this subject, newest first."* → `search_sudoc` with a document-type filter
+- *"List the theses defended on this subject since 2015, with their advisors."* → `search_sudoc` with `doc_type="these"` and `year_from=2015`
+- *"Check these 12 PPNs from my bibliography."* → `lookup_by_ppn` with a list
+- *"The most recent books on open science, one line per work rather than per edition."* → `search_sudoc` with `sort="date_desc"` and `group_editions=true`
+- *"Which university libraries hold this book?"* → `get_holdings`
 
 ---
 
@@ -278,17 +301,19 @@ curl -i http://localhost:8012/sse    # sse
 
 ## Troubleshooting
 
-- **Zero results despite a valid query** — the most common cause is `=` not
-  being encoded as `%3D`. When using the server's tools this is automatic;
-  only relevant if you build raw SRU URLs yourself.
-- **Zero results on an accented query** — Sudoc is more permissive without
-  accents: `mti=memoires` matches both `mémoires` and `memoires`. Prefer the
-  unaccented form for broader coverage.
+- **Zero results despite a valid query** — read the `hint` field. Common
+  causes: accents (`mti=memoires` matches both `mémoires` and `memoires`, the
+  accented form only itself), a phrase index (`per`, `org`, `vma`, `tco`) given
+  an approximate form (truncate it or check it with `scan_index`), too many
+  ANDed words.
+- **`error` names an SRU diagnostic** — the Sudoc rejected the query syntax
+  (unbalanced parenthesis or quote, unknown index). Unknown index keys are
+  caught before the request, with the list of valid keys.
 - **Slow responses** — the Sudoc SRU can be sluggish during peak hours.
-  Increase `--http-timeout` if you hit timeouts regularly. A 200 ms courtesy
-  pause is applied between paginated requests to avoid hammering the service.
-- **`scan_index` returns no terms** — verify the index key is valid (see the
-  `search_sudoc` tool docstring for the full index list).
+  Increase `--http-timeout` if you hit timeouts regularly. Each tool call makes
+  a single SRU request; page through long result lists with `start`.
+- **`scan_index` returns no terms** — the index key is checked against the
+  list of Sudoc indexes; an unknown key is reported in `error`.
 - **First run is slow** — `uv` is resolving and caching dependencies; subsequent
   runs start in under a second.
 
@@ -296,12 +321,24 @@ curl -i http://localhost:8012/sse    # sse
 
 ## Browser demo / Hugging Face Space
 
-[`demo/`](demo/) holds a **standalone** Gradio app that re-implements **every**
-tool of `mcp_server.py` — `search_sudoc`, `lookup_by_ppn`, `lookup_by_isbn`,
-`count_records` and `scan_index` — against the same upstream and wraps them in a
-browser UI. Same names, same response shape; only the argument surface and the
-result caps may be narrower, and each narrowing is stated in the tool docstring
-and in [`demo/README.md`](./demo/README.md). Change one, change the other.
+[`demo/`](demo/) holds a Gradio app, deployable as a Hugging Face Space, that
+serves the same six tools: it imports `demo/sudoc_core.py`, generated from
+`mcp_server.py`, and only adds the browser UI and tighter caps (10 results, 10
+PPNs). The Modal copy is generated the same way.
+
+## Development
+
+```bash
+# after any change to mcp_server.py: regenerate demo/sudoc_core.py and the Modal copy
+python3 mcp/sudoc-sru/scripts/sync_copies.py
+
+# offline tests — SRU responses replayed from tests/fixtures/
+uv run --with 'fastmcp>=3.4,<4' --with httpx --with pytest pytest mcp/sudoc-sru/tests -q
+
+# live checks against www.sudoc.abes.fr and www.sudoc.fr (UNIMARC zones, sort keys,
+# diagnostics, encoding, holdings)
+uv run --with 'fastmcp>=3.4,<4' --with httpx python mcp/sudoc-sru/scripts/live_check.py
+```
 
 ---
 
@@ -309,4 +346,5 @@ and in [`demo/README.md`](./demo/README.md). Change one, change the other.
 
 - Companion skill: [`skills/search-records-sudoc`](../../skills/search-records-sudoc/SKILL.md)
 - Sudoc SRU documentation: <https://documentation.abes.fr/sudoc/manuels/administration/aidewebservices/index.html#SRU>
+- Abes user guide of the Sudoc SRU service (July 2023): <https://abes.fr/wp-content/uploads/2023/05/guide-utilisation-service-sru-catalogue-sudoc.pdf>
 - MCP protocol: <https://modelcontextprotocol.io>

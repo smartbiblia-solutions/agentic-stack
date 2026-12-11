@@ -16,9 +16,9 @@ same envelope:
 - `count_records`
 - `scan_index`
 
-The copy is **hand-kept**, exactly like `../demo/`: change a tool in
-`../mcp_server.py` and change it here in the same commit. Nothing enforces it —
-`test_tool` below is the check.
+The body of `make_mcp_server()` is **generated** from `../mcp_server.py`: after
+any change to the canonical server, run `python3 mcp/sudoc-sru/scripts/sync_copies.py`
+and commit both files. `test_tool` below checks a deployment.
 
 ## Deploy
 

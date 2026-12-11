@@ -10,9 +10,10 @@ Sudoc SRU MCP server.
 Expose le catalogue Sudoc (Système Universitaire de Documentation, ABES)
 via le protocole MCP. Toutes les interrogations passent par le service SRU
 public de l'Abes : https://www.sudoc.abes.fr/cbs/sru/
-Aucune clé API requise.
+Aucune clé API requise. Référence : « Guide d'utilisation du service SRU du
+catalogue Sudoc » (Abes, juillet 2023).
 
-Trois façons de lancer le serveur :
+Quatre façons de lancer le serveur :
 
   # 1. Zero-install — exécution directe depuis GitHub (uv télécharge tout)
   uv run https://raw.githubusercontent.com/smartbiblia-solutions/agentic-stack/main/mcp/sudoc-sru/mcp_server.py \
@@ -48,16 +49,19 @@ Protocole SRU — règle d'encodage critique :
     à l'intérieur du paramètre `query=`, il faut obligatoirement encoder
     `=` en `%3D`. Exemple : query=mti%3Djardins
     Les outils de ce serveur acceptent la syntaxe naturelle (`mti=jardins`)
-    et appliquent l'encodage automatiquement.
+    et encodent toute la requête (RFC 3986) avant l'envoi.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import re
 import time
+import unicodedata
+import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any
 
@@ -108,73 +112,205 @@ JITTER_MAX     = max(0.0, args.jitter_max)
 TRACE_DEFAULT  = args.trace
 
 SRU_BASE_URL = "https://www.sudoc.abes.fr/cbs/sru/"
-SRU_NS       = {"srw": "http://www.loc.gov/zing/srw/"}
+SRW          = "{http://www.loc.gov/zing/srw/}"
+DIAG         = "{http://www.loc.gov/zing/srw/diagnostic/}"
+
+# Plafonds : une page de search_sudoc est lue par un LLM, pas par un script.
+MAX_PAGE      = 50     # notices par appel de search_sudoc (le SRU accepte 1000)
+MAX_PPN_BATCH = 50     # PPN par appel de lookup_by_ppn
+MAX_SCAN      = 100    # termes par appel de scan_index
+ABSTRACT_CAP  = 600    # caractères de résumé dans une page de résultats
+LIST_CAP      = 10     # sujets / mots-clés par notice dans une page de résultats
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# SECTION : SRU query encoding
+# SECTION : vocabulaire du SRU Sudoc (guide Abes, annexes)
 # ══════════════════════════════════════════════════════════════════════════════
-#
-# Règle absolue du protocole SRU (ABES) :
-#   Le `=` dans une clause de recherche doit TOUJOURS être encodé %3D.
-#   Sans cela, le serveur confond l'opérateur de recherche avec le séparateur
-#   de paramètre URL et renvoie une erreur ou zéro résultat.
-#
-# Tableau complet des encodages :
-#   =    → %3D   (OBLIGATOIRE après chaque clé d'index)
-#   |    → %7C   (opérateur booléen OU)
-#   "    → %22   (expression exacte)
-#   ,    → %2C   (index PER : Nom,Prénom)
-#   /    → %2F   (index COT : cotes)
-#   >=   → %3E%3D (date supérieure ou égale)
-#   <=   → %3C%3D (date inférieure ou égale)
-#   >    → %3E   (date strictement supérieure)
-#   <    → %3C   (date strictement inférieure)
-#   *              (troncature — passé tel quel, accepté par le serveur)
-#   -              (tirets dans identifiants — passé tel quel)
-#   espace → +    (entre tokens, hors phrases quotées)
 
-def _encode_query(raw: str) -> str:
+# Clés d'index → type (numérique / mot / phrase).
+INDEXES: dict[str, str] = {
+    # numéros
+    "ppn": "numérique", "num": "numérique", "isb": "numérique", "isn": "numérique",
+    "nnt": "numérique", "sou": "numérique", "ocn": "numérique", "doi": "numérique",
+    # titre
+    "mti": "mot", "tco": "phrase", "tab": "phrase", "col": "mot",
+    # auteur
+    "aut": "mot", "per": "phrase", "org": "phrase",
+    # sujet
+    "msu": "mot", "vma": "phrase", "fgr": "mot", "msa": "mot", "mee": "mot",
+    # notes
+    "nth": "mot", "res": "mot", "lva": "mot", "fir": "mot", "rec": "mot",
+    # exemplaires
+    "rbc": "numérique", "pcp": "mot", "rpc": "mot", "bqt": "mot", "cot": "phrase",
+    # autres
+    "tou": "mot", "edi": "mot",
+}
+PHRASE_INDEXES = {k for k, v in INDEXES.items() if v == "phrase"}
+# Index mot à essayer quand un index phrase ne trouve rien.
+WORD_FALLBACK = {"tco": "mti", "tab": "mti", "per": "aut", "org": "aut",
+                 "vma": "msu", "cot": "tou"}
+# Limitations : jamais seules dans une requête (guide, « Clés de recherche »).
+LIMITS = {"tdo", "lan", "lai", "pay", "pai", "apu"}
+
+TDO = {
+    "a": "articles", "b": "monographies imprimées", "f": "manuscrits",
+    "g": "enregistrements sonores musicaux", "i": "images fixes",
+    "k": "cartes", "m": "partitions", "n": "enregistrements sonores non musicaux",
+    "o": "monographies électroniques", "t": "périodiques et collections",
+    "v": "documents audiovisuels", "x": "objets, multimédia",
+    "y": "thèses (version de soutenance, imprimées et électroniques)",
+}
+# Synonymes acceptés pour doc_type, pour les modèles qui ne connaissent pas les codes.
+TDO_ALIASES = {
+    "article": "a", "articles": "a",
+    "livre": "b", "livres": "b", "book": "b", "books": "b", "monographie": "b",
+    "manuscrit": "f", "manuscript": "f",
+    "image": "i", "carte": "k", "map": "k", "partition": "m", "score": "m",
+    "ebook": "o", "e-book": "o", "livre electronique": "o", "livre électronique": "o",
+    "periodique": "t", "périodique": "t", "revue": "t", "journal": "t", "serial": "t",
+    "audiovisuel": "v", "video": "v", "vidéo": "v",
+    "these": "y", "thèse": "y", "theses": "y", "thèses": "y", "thesis": "y",
+}
+# Les 10 langues et 11 pays qui passent par LAN / PAY ; tous les autres par LAI / PAI.
+LAN_CODES = {"ger", "eng", "spa", "fre", "ita", "lat", "dut", "pol", "por", "rus"}
+LANG_ALIASES = {"fra": "fre", "deu": "ger", "nld": "dut", "fr": "fre", "en": "eng",
+                "de": "ger", "es": "spa", "it": "ita", "la": "lat", "nl": "dut",
+                "pl": "pol", "pt": "por", "ru": "rus"}
+PAY_CODES = {"de", "be", "ca", "es", "us", "fr", "it", "nl", "gb", "ru", "ch"}
+
+# Codes de fonction UNIMARC ($4) les plus fréquents dans le Sudoc.
+ROLES = {
+    "070": "auteur", "340": "éditeur scientifique", "730": "traducteur",
+    "080": "préfacier", "440": "illustrateur", "651": "directeur de publication",
+    "727": "directeur de thèse", "555": "membre du jury", "956": "président du jury",
+    "958": "rapporteur", "295": "établissement de soutenance",
+    "996": "école doctorale", "981": "laboratoire", "985": "partenaire de recherche",
+    "995": "établissement de cotutelle", "710": "rédacteur", "650": "éditeur commercial",
+}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SECTION : construction et encodage des requêtes
+# ══════════════════════════════════════════════════════════════════════════════
+
+_CLAUSE = re.compile(r"(?<![\w.])(?:pica\.)?([A-Za-z]+)\s*=")
+
+
+def _index_keys(query: str) -> list[str]:
+    """Clés d'index (ou de limitation) écrites dans la requête, hors expressions entre guillemets."""
+    unquoted = re.sub(r'"[^"]*"', " ", query)
+    return [k.lower() for k in _CLAUSE.findall(unquoted)]
+
+
+def _encode(raw: str) -> str:
     """
-    Encode une chaîne SRU naturelle pour une inclusion sûre après `&query=`.
+    Encode une requête en syntaxe naturelle pour le paramètre `query=`.
 
-    Le appelant écrit la syntaxe naturelle, ex. : ``mti=jardins and japonais``
-    ou ``aut=zola and mti=nana``. Cette fonction :
-      1. Encode `=` → %3D (le changement le plus critique)
-      2. Encode `"` → %22, `,` → %2C, `/` → %2F, `|` → %7C
-      3. Remplace les espaces par `+`
-
-    Idempotente : si la chaîne contient déjà `%3D`, elle est renvoyée telle
-    quelle (le appelant a déjà encodé manuellement).
+    Toute la chaîne est encodée en RFC 3986 (`=` → %3D, `"` → %22, `,` → %2C,
+    `/` → %2F, `|` → %7C, `>` → %3E, `<` → %3C, `&` → %26, `#` → %23, espace →
+    %20…) ; seul `*`, la troncature, reste tel quel. Une requête déjà encodée
+    (elle contient des séquences %XX) est d'abord décodée, pour ne pas être
+    encodée deux fois. `+`, synonyme de `and` pour le Sudoc, devient une espace.
     """
-    # Déjà encodé — passer en l'état
-    if "%3D" in raw or "%3d" in raw:
-        return raw
-
-    encoded = raw.replace("=", "%3D")
-    encoded = encoded.replace('"', "%22")
-    encoded = encoded.replace(",", "%2C")
-    encoded = encoded.replace("/", "%2F")
-    encoded = encoded.replace("|", "%7C")
-    encoded = re.sub(r" +", "+", encoded.strip())
-    return encoded
+    s = raw.strip()
+    if re.search(r"%[0-9A-Fa-f]{2}", s):
+        s = urllib.parse.unquote(s)
+    s = re.sub(r"\s*\+\s*", " ", s)
+    return urllib.parse.quote(s, safe="*")
 
 
-def _build_url(
-    query_encoded: str,
+def _build_query(
+    query: str,
     *,
-    start_record: int = 1,
-    maximum_records: int = 10,
-) -> str:
-    """Assemble l'URL SRU searchRetrieve complète."""
-    params = (
-        f"operation=searchRetrieve"
-        f"&version=1.1"
-        f"&recordSchema=unimarc"
-        f"&maximumRecords={maximum_records}"
-        f"&startRecord={start_record}"
-    )
-    return f"{SRU_BASE_URL}?{params}&query={query_encoded}"
+    doc_type: str | None = None,
+    language: str | None = None,
+    country: str | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+) -> tuple[str | None, str | None, list[str]]:
+    """
+    Valide la requête et lui ajoute les limitations.
+
+    Renvoie (requête complète, erreur, remarques). Une requête sans clé d'index
+    est cherchée dans tous les mots (`tou=`) ; une clé inconnue est refusée avec
+    la liste des clés valides, au lieu d'un échec silencieux côté serveur.
+    """
+    notes: list[str] = []
+    q = (query or "").strip()
+    if not q:
+        return None, "Requête vide.", notes
+    keys = _index_keys(urllib.parse.unquote(q) if "%" in q else q)
+    if not keys:
+        q = f"tou={q}"
+        notes.append("Aucun index dans la requête : recherche dans tous les mots (tou=).")
+        keys = ["tou"]
+    unknown = sorted({k for k in keys if k not in INDEXES and k not in LIMITS})
+    if unknown:
+        return None, (
+            f"Clé(s) d'index inconnue(s) : {', '.join(unknown)}. Index valides : "
+            f"{', '.join(INDEXES)} ; limitations : {', '.join(sorted(LIMITS))}."
+        ), notes
+    if all(k in LIMITS for k in keys):
+        return None, ("Une requête ne peut pas contenir que des limitations (tdo, lan, lai, "
+                      "pay, pai, apu) : ajoutez au moins un index, par ex. tou=… ."), notes
+
+    limitations: list[str] = []
+    if doc_type:
+        code = doc_type.strip().lower()
+        code = TDO_ALIASES.get(code, code)
+        if code not in TDO:
+            return None, (f"doc_type inconnu : '{doc_type}'. Codes : "
+                          + ", ".join(f"{k}={v}" for k, v in TDO.items())), notes
+        limitations.append(f"tdo={code}")
+    if language:
+        code = language.strip().lower()
+        code = LANG_ALIASES.get(code, code)
+        if not re.fullmatch(r"[a-z]{3}", code):
+            return None, (f"language : code ISO 639-2/3 à 3 lettres attendu (fre, eng, ger…), "
+                          f"reçu '{language}'."), notes
+        # Un terme égal à une clé d'index doit être entre guillemets (ex. persan : lai="per").
+        value = f'"{code}"' if code in INDEXES or code in LIMITS else code
+        limitations.append(f"lan={value}" if code in LAN_CODES else f"lai={value}")
+    if country:
+        code = country.strip().lower()
+        if code == "uk":
+            code = "gb"
+        if not re.fullmatch(r"[a-z]{2}", code):
+            return None, f"country : code ISO 3166 à 2 lettres attendu (fr, de, jp…), reçu '{country}'.", notes
+        limitations.append(f"pay={code}" if code in PAY_CODES else f"pai={code}")
+    if year_from is not None and year_to is not None:
+        if year_from > year_to:
+            year_from, year_to = year_to, year_from
+        limitations.append(f"apu={year_from}" if year_from == year_to
+                           else f"apu={year_from}-{year_to}")
+    elif year_from is not None:
+        limitations.append(f"apu=>={year_from}")   # encodé apu%3D%3E%3D2010, forme du guide
+    elif year_to is not None:
+        limitations.append(f"apu=<={year_to}")
+
+    # Les opérateurs ont tous la même priorité et s'appliquent de gauche à droite :
+    # « a or b and tdo=y » vaut « (a or b) and tdo=y ». Inutile de parenthéser.
+    full = q if not limitations else q + " and " + " and ".join(limitations)
+    return full, None, notes
+
+
+# Clés de tri annoncées par l'opération explain du SRU Sudoc (sortkeyInfo), au format
+# SRU 1.1 « clé,schéma,ascendant(1/0),casse,valeur manquante ».
+SORT_KEYS = {
+    "relevance": "RLV,pica,0,,",
+    "date_desc": "YOP,pica,0,,",
+    "date_asc": "YOP,pica,1,,",
+    "title": "title,dc,1,,",
+    "author": "creator,dc,1,,",
+}
+
+
+def _search_url(query: str, *, start: int = 1, maximum: int = 10, sort: str | None = None) -> str:
+    url = (f"{SRU_BASE_URL}?operation=searchRetrieve&version=1.1&recordSchema=unimarc"
+           f"&maximumRecords={maximum}&startRecord={start}&query={_encode(query)}")
+    if sort:
+        url += "&sortKeys=" + urllib.parse.quote(SORT_KEYS[sort], safe="")
+    return url
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -198,357 +334,466 @@ def _should_retry(status_code: int) -> bool:
     return status_code in (429, 500, 502, 503, 504)
 
 
-def _get_xml(
-    url: str,
-    *,
-    trace: bool = False,
-) -> tuple[ET.Element, list[dict]]:
-    """
-    GET synchrone avec retry exponentiel. Renvoie (xml_root, trace_events).
+class SruError(Exception):
+    """Échec d'un appel SRU, avec un message lisible par un agent."""
 
-    Codes retriés : 429, 500, 502, 503, 504. Les timeouts sont aussi retriés.
-    Lève RuntimeError si toutes les tentatives échouent.
-    """
-    trace_events: list[dict] = []
+
+def _fetch(url: str, trace: list[dict] | None, service: str = "Sudoc SRU") -> bytes:
+    """GET avec retry exponentiel (429, 5xx, timeouts, erreurs de connexion) ; renvoie le corps."""
     started = time.perf_counter()
-    last_status: int | None = None
-    last_error:  str | None = None
-
+    last = ""
     for attempt in range(MAX_RETRIES):
         t0 = time.perf_counter()
-        if trace:
-            trace_events.append({
-                "event": "http_request", "method": "GET", "url": url,
-                "attempt": attempt + 1, "max_retries": MAX_RETRIES,
-                "timeout_s": HTTP_TIMEOUT,
-            })
+        if trace is not None:
+            trace.append({"event": "http_request", "url": url, "attempt": attempt + 1})
         try:
             resp = HTTP.get(url)
-            last_status = resp.status_code
-
-            if trace:
-                trace_events.append({
-                    "event": "http_response",
-                    "status_code": resp.status_code,
-                    "attempt": attempt + 1,
-                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
-                })
-
-            if resp.status_code == 200:
-                root = ET.fromstring(resp.content.decode("utf-8"))
-                if trace:
-                    trace_events.append({
-                        "event": "http_success",
-                        "total_elapsed_ms": int((time.perf_counter() - started) * 1000),
-                    })
-                return root, trace_events
-
-            if _should_retry(resp.status_code) and attempt < MAX_RETRIES - 1:
-                sleep_s = _backoff_sleep(attempt)
-                if trace:
-                    trace_events.append({
-                        "event": "http_retry_sleep",
-                        "status_code": resp.status_code,
-                        "attempt": attempt + 1,
-                        "sleep_s": round(sleep_s, 3),
-                    })
-                time.sleep(sleep_s)
-                continue
-
-            resp.raise_for_status()
-
-        except httpx.TimeoutException as e:
-            last_error = f"timeout: {e}"
-            if trace:
-                trace_events.append({
-                    "event": "http_timeout", "attempt": attempt + 1,
-                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
-                })
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            last = f"{type(e).__name__}: {e}"
+            if trace is not None:
+                trace.append({"event": "http_error", "attempt": attempt + 1, "message": last})
             if attempt < MAX_RETRIES - 1:
-                sleep_s = _backoff_sleep(attempt)
-                if trace:
-                    trace_events.append({
-                        "event": "http_retry_sleep", "reason": "timeout",
-                        "sleep_s": round(sleep_s, 3),
-                    })
-                time.sleep(sleep_s)
+                time.sleep(_backoff_sleep(attempt))
                 continue
-            raise
+            raise SruError(f"{service} injoignable après {MAX_RETRIES} tentatives ({last}).") from e
+        if trace is not None:
+            trace.append({"event": "http_response", "status_code": resp.status_code,
+                          "elapsed_ms": int((time.perf_counter() - t0) * 1000)})
+        if resp.status_code == 200:
+            if trace is not None:
+                trace.append({"event": "http_success",
+                              "total_elapsed_ms": int((time.perf_counter() - started) * 1000)})
+            return resp.content
+        last = f"HTTP {resp.status_code}"
+        if _should_retry(resp.status_code) and attempt < MAX_RETRIES - 1:
+            time.sleep(_backoff_sleep(attempt))
+            continue
+        raise SruError(f"{service} : {last} sur {url}")
+    raise SruError(f"{service} : échec après {MAX_RETRIES} tentatives ({last}).")
 
-        except httpx.HTTPError as e:
-            last_error = str(e)
-            if trace:
-                trace_events.append({
-                    "event": "http_error", "attempt": attempt + 1, "message": str(e),
-                })
-            raise
 
-    raise RuntimeError(
-        f"Sudoc SRU : échec après {MAX_RETRIES} tentatives sur {url} "
-        f"(status={last_status}, error={last_error})"
-    )
+def _get_xml(url: str, trace: list[dict] | None) -> ET.Element:
+    """
+    Réponse SRU parsée. Les diagnostics SRU, renvoyés en HTTP 200 dans
+    <diag:diagnostics>, deviennent une SruError quand la réponse ne contient
+    aucune notice : une requête mal formée ne passe pas pour un résultat vide.
+    """
+    try:
+        root = ET.fromstring(_fetch(url, trace))
+    except ET.ParseError as e:
+        raise SruError(f"Réponse SRU illisible (XML invalide) : {e}") from e
+    diags = _diagnostics(root)
+    if diags and _total(root) == 0:
+        raise SruError("Le Sudoc a refusé la requête : " + " ; ".join(diags))
+    return root
+
+
+# Diagnostics SRU 1.1 fréquents (liste LOC), traduits pour l'agent.
+_DIAG_HINTS = {
+    "1": "erreur générale du serveur",
+    "10": "erreur de syntaxe dans la requête (parenthèse, guillemet ou opérateur mal placé)",
+    "16": "index non reconnu",
+    "19": "relation non reconnue pour cet index",
+    "27": "terme de recherche vide",
+    "61": "startRecord au-delà du nombre de résultats",
+}
+
+
+def _diagnostics(root: ET.Element) -> list[str]:
+    out = []
+    # Forme standard <diag:diagnostics><diag:diagnostic><diag:uri>… ; le guide Abes
+    # montre aussi <diag:diagnostics><diag:uri>… sans élément intermédiaire.
+    blocks = list(root.iter(f"{DIAG}diagnostic")) + [
+        d for d in root.iter(f"{DIAG}diagnostics") if d.find(f"{DIAG}uri") is not None]
+    for d in blocks:
+        uri = (d.findtext(f"{DIAG}uri") or "").strip()
+        code = uri.rsplit("/", 1)[-1]
+        if uri.endswith("/1/0"):
+            # Le guide montre ce diagnostic « 0 » dans une réponse réussie : ce n'est pas une erreur.
+            continue
+        details = (d.findtext(f"{DIAG}details") or "").strip()
+        message = (d.findtext(f"{DIAG}message") or "").strip()
+        text = message or _DIAG_HINTS.get(code, "")
+        out.append(", ".join(x for x in (f"diagnostic {code}" if code else uri, text, details) if x))
+    return out
+
+
+def _total(root: ET.Element) -> int:
+    el = root.find(f".//{SRW}numberOfRecords")
+    try:
+        return int(el.text) if el is not None and el.text else 0
+    except ValueError:
+        return 0
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # SECTION : UNIMARC parsing
 # ══════════════════════════════════════════════════════════════════════════════
 #
-# Le format renvoyé par le SRU Sudoc est l'UNIMARC encapsulé en XML.
-# Structure d'une notice :
+# Le SRU renvoie l'UNIMARC encapsulé en XML : <record><leader/><controlfield
+# tag="001"/><datafield tag="200" ind1 ind2><subfield code="a"/>…</datafield>…
 #
-#   <srw:record>
-#     <srw:recordData>
-#       <record>
-#         <controlfield tag="001">PPN</controlfield>
-#         <datafield tag="200" ind1=" " ind2=" ">
-#           <subfield code="a">Titre principal</subfield>
-#           <subfield code="e">Sous-titre</subfield>
-#         </datafield>
-#         ...
-#       </record>
-#     </srw:recordData>
-#   </srw:record>
+# Zones lues :
+#   001 PPN · 010 $a ISBN · 011 $a ISSN · 017 $a DOI ($2 DOI) · 029 $b NNT
+#   100 $a/9-12 année · 101 $a langues · 200 $a $e $h $i titre · 214 / 210
+#   publication (214 depuis RDA-FR, 210 avant) · 215 $a description · 225 / 410
+#   collection · 300 / 320 notes · 328 note de thèse · 330 $a résumé
+#   510 $a titre parallèle · 541 $a titre traduit · 600-608 sujets · 610 mots-clés
+#   676 $a Dewey · 686 $a autres classifications · 700-702 personnes et
+#   710-712 collectivités ($3 PPN IdRef, $4 code de fonction) · 856 $u URL
 #
-# Correspondance des zones UNIMARC utilisées ici :
-#   001        → PPN (identifiant Sudoc)
-#   010 $a     → ISBN
-#   011 $a     → ISSN
-#   100 $a     → données codées (année extraite positions 9-12)
-#   101 $a     → code langue (ISO 639-2)
-#   200 $a $e  → titre principal + sous-titre
-#   210 $a $c $d → lieu / éditeur / date de publication
-#   215 $a     → description physique
-#   300 $a     → notes générales
-#   320 $a     → notes bibliographiques
-#   328 $b $d $e $f → note de thèse (type, discipline, établissement, année)
-#   410 $t     → titre de la collection / série
-#   600–686    → points d'accès sujet (équivalents VMA/MSU)
-#   700 $a $b  → auteur personne principal (Nom, Prénom)
-#   701 $a $b  → auteurs personnes supplémentaires
-#   710 $a     → collectivité auteur principale
-#   711 $a     → collectivités auteurs supplémentaires
-#   856 $u     → URL (ressources électroniques)
+# Zone 328 (note de thèse) : $b type de diplôme, $c discipline, $e établissement,
+# $d année de soutenance, $a note non structurée (notices anciennes).
+
+def _local(tag: str) -> str:
+    return tag.split("}", 1)[-1]
+
 
 def _unimarc_root(record_data_el: ET.Element) -> ET.Element | None:
     """Extrait l'élément <record> UNIMARC depuis le wrapper <srw:recordData>."""
     for elem in record_data_el.iter():
-        local = elem.tag.split("}", 1)[-1]
-        if local == "record":
-            has_marc = any(
-                child.tag.split("}", 1)[-1] in {"datafield", "controlfield"}
-                for child in elem.iter()
-            )
-            if has_marc:
-                return elem
+        if _local(elem.tag) == "record" and any(
+            _local(c.tag) in {"datafield", "controlfield"} for c in elem
+        ):
+            return elem
     return None
 
 
-def _ctrl(record: ET.Element, tag: str) -> str | None:
-    """Retourne le texte d'un champ de contrôle UNIMARC (ex. 001)."""
-    for el in record.iter():
-        if el.tag.split("}", 1)[-1] == "controlfield" and el.get("tag") == tag:
-            return (el.text or "").strip() or None
-    return None
+class _Rec:
+    """Index des zones d'une notice UNIMARC, construit une fois par notice."""
+
+    def __init__(self, record: ET.Element):
+        self.leader = ""
+        self.ctrl: dict[str, str] = {}
+        self.fields: dict[str, list[ET.Element]] = {}
+        for el in record:
+            name = _local(el.tag)
+            if name == "leader":
+                self.leader = el.text or ""
+            elif name == "controlfield":
+                self.ctrl.setdefault(el.get("tag", ""), (el.text or "").strip())
+            elif name == "datafield":
+                self.fields.setdefault(el.get("tag", ""), []).append(el)
+
+    def dfs(self, *tags: str) -> list[ET.Element]:
+        return [df for t in tags for df in self.fields.get(t, [])]
+
+    def all(self, tag: str, code: str) -> list[str]:
+        return [v for df in self.dfs(tag) for v in _sub(df, code)]
+
+    def first(self, tags: tuple[str, ...] | str, code: str) -> str | None:
+        for t in (tags,) if isinstance(tags, str) else tags:
+            vals = self.all(t, code)
+            if vals:
+                return vals[0]
+        return None
 
 
-def _subfields(record: ET.Element, tag: str, *codes: str) -> list[str]:
-    """
-    Collecte les valeurs de sous-champs pour un tag donné et des codes donnés.
-    Retourne une liste plate de toutes les occurrences (répétitions incluses).
-    """
-    results = []
-    for df in record.iter():
-        if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == tag:
-            for sf in df:
-                if sf.tag.split("}", 1)[-1] == "subfield":
-                    code = sf.get("code", "")
-                    if not codes or code in codes:
-                        v = (sf.text or "").strip()
-                        if v:
-                            results.append(v)
-    return results
+def _sub(df: ET.Element, code: str) -> list[str]:
+    out = []
+    for sf in df:
+        if _local(sf.tag) == "subfield" and sf.get("code") == code:
+            v = (sf.text or "").strip()
+            if v:
+                out.append(v)
+    return out
 
 
-def _first(record: ET.Element, tag: str, *codes: str) -> str | None:
-    """Premier sous-champ correspondant, ou None."""
-    vals = _subfields(record, tag, *codes)
+def _sub1(df: ET.Element, code: str) -> str | None:
+    vals = _sub(df, code)
     return vals[0] if vals else None
 
 
-def _first_in_df(df: ET.Element, code: str) -> str | None:
-    """Premier sous-champ de code donné dans un élément datafield déjà isolé."""
-    for sf in df:
-        if sf.tag.split("}", 1)[-1] == "subfield" and sf.get("code") == code:
-            return (sf.text or "").strip() or None
-    return None
+def _clean(s: str) -> str:
+    # Le Sudoc marque les articles non classants par des caractères NSB/NSE.
+    return re.sub(r"[\x88\x89\x98\x9c]", "", s).strip(" /:;,.")
 
 
-def _format_record(record: ET.Element) -> dict:
-    """
-    Convertit une notice UNIMARC XML en dict Python normalisé.
+def _dedupe(items: list) -> list:
+    seen, out = set(), []
+    for x in items:
+        key = repr(x)
+        if key not in seen:
+            seen.add(key)
+            out.append(x)
+    return out
 
-    Champs extraits : PPN, titre, auteurs (personnes + collectivités), année,
-    éditeur, lieu de publication, langue, ISBN, ISSN, note de thèse, sujets
-    (RAMEAU), collection/série, description physique, notes, URLs.
 
-    Le champ `sudoc_url` est construit à partir du PPN :
-    https://www.sudoc.fr/<PPN>
-    """
-    ppn = _ctrl(record, "001")
+def _title(r: _Rec) -> str | None:
+    df = (r.dfs("200") or [None])[0]
+    if df is None:
+        return None
+    parts = [_clean(v) for v in _sub(df, "a")]
+    title = " ; ".join(p for p in parts if p)
+    for sub in _sub(df, "e"):
+        title += f" : {_clean(sub)}"
+    for code in ("h", "i"):          # numéro et titre de partie (volumes)
+        for v in _sub(df, code):
+            title += f". {_clean(v)}"
+    return title or None
 
-    # ── Titre (200 $a + $e séparés par " : ") ────────────────────────────────
-    title_parts = _subfields(record, "200", "a", "e")
-    title = " : ".join(title_parts) if title_parts else None
 
-    # ── Auteurs personnes (700 / 701 : $a Nom, $b Prénom) ────────────────────
-    authors: list[str] = []
-    for tag in ("700", "701"):
-        for df in record.iter():
-            if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == tag:
-                lastname  = _first_in_df(df, "a")
-                firstname = _first_in_df(df, "b")
-                if lastname:
-                    name = f"{lastname}, {firstname}" if firstname else lastname
-                    if name not in authors:
-                        authors.append(name)
+def _publication(r: _Rec) -> tuple[str | None, str | None, str | None]:
+    """(éditeur, lieu, date textuelle) — 214 (RDA-FR) prioritaire, puis 210."""
+    # En 214, l'indicateur 2 donne la fonction : 1 = publication.
+    zones = sorted(r.dfs("214"), key=lambda df: df.get("ind2") != "1") + r.dfs("210")
+    for df in zones:
+        pub, place, date = _sub1(df, "c"), _sub1(df, "a"), _sub1(df, "d")
+        if pub or place or date:
+            return (_clean(pub) if pub else None, _clean(place) if place else None, date)
+    return None, None, None
 
-    # ── Auteurs collectivités (710 / 711 : $a) ────────────────────────────────
-    corp_authors: list[str] = []
-    for tag in ("710", "711"):
-        for df in record.iter():
-            if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == tag:
-                name = _first_in_df(df, "a")
-                if name and name not in corp_authors:
-                    corp_authors.append(name)
 
-    # ── Année de publication ──────────────────────────────────────────────────
-    # Source primaire : zone 100 $a, positions 9-12 (année de publication)
-    year: int | None = None
-    raw_100a = _first(record, "100", "a")
-    if raw_100a and len(raw_100a) >= 13:
-        try:
-            year = int(raw_100a[9:13])
-        except ValueError:
-            pass
-    # Fallback : zone 210 $d (date de publication textuelle)
-    if year is None:
-        raw_210d = _first(record, "210", "d")
-        if raw_210d:
-            m = re.search(r"\b(1[0-9]{3}|20[0-9]{2})\b", raw_210d)
-            if m:
-                year = int(m.group(1))
+def _year(r: _Rec, date_text: str | None) -> int | None:
+    raw = r.first("100", "a")
+    if raw and len(raw) >= 13 and raw[9:13].isdigit():
+        y = int(raw[9:13])
+        if y > 0:
+            return y
+    m = re.search(r"\b(1[0-9]{3}|20[0-9]{2})\b", date_text or "")
+    return int(m.group(1)) if m else None
 
-    # ── Note de thèse (328) ───────────────────────────────────────────────────
-    # Zone UNIMARC 328 : $b type, $d discipline, $e établissement, $f année
-    thesis: dict | None = None
-    for df in record.iter():
-        if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == "328":
-            thesis = {
-                "type":        _first_in_df(df, "b"),
-                "discipline":  _first_in_df(df, "d"),
-                "institution": _first_in_df(df, "e"),
-                "year":        _first_in_df(df, "f"),
-            }
-            break  # Une seule zone 328 attendue par notice
 
-    # ── Sujets (600–686 : tous les sous-champs concaténés par " -- ") ─────────
-    # Ces zones couvrent les vedettes RAMEAU et MeSH selon la zone utilisée.
+def _name(df: ET.Element, corporate: bool) -> str | None:
+    a = _sub1(df, "a")
+    if not a:
+        return None
+    if corporate:
+        parts = [a] + _sub(df, "b")
+        return ". ".join(_clean(p) for p in parts if p)
+    b = _sub1(df, "b")
+    return f"{_clean(a)}, {_clean(b)}" if b else _clean(a)
+
+
+def _people(r: _Rec) -> tuple[list[dict], list[dict], list[dict]]:
+    """(auteurs, autres contributeurs, collectivités), avec PPN IdRef et fonction."""
+    authors: list[dict] = []
+    contributors: list[dict] = []
+    orgs: list[dict] = []
+    for tag in ("700", "701", "702", "710", "711", "712"):
+        corporate = tag.startswith("71")
+        for df in r.dfs(tag):
+            name = _name(df, corporate)
+            if not name:
+                continue
+            entry: dict[str, Any] = {"name": name}
+            idref = _sub1(df, "3")
+            if idref:
+                entry["idref"] = idref
+            codes = _sub(df, "4")
+            role_code = codes[0] if codes else None
+            if corporate:
+                if role_code:
+                    entry["role"] = ROLES.get(role_code, role_code)
+                orgs.append(entry)
+            elif role_code in (None, "070") and tag != "702":
+                authors.append(entry)
+            else:
+                entry["role"] = ROLES.get(role_code, role_code) if role_code else "contributeur"
+                contributors.append(entry)
+    return _dedupe(authors), _dedupe(contributors), _dedupe(orgs)
+
+
+_HEADING_CODES = set("abcdfjtxyz")
+
+
+def _subjects(r: _Rec) -> tuple[list[str], list[str], list[str]]:
+    """(vedettes matière, mots-clés libres, indices de classification)."""
     subjects: list[str] = []
-    subject_tags = {str(t) for t in range(600, 687)}
-    for df in record.iter():
-        if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") in subject_tags:
-            parts = []
-            for sf in df:
-                if sf.tag.split("}", 1)[-1] == "subfield":
-                    v = (sf.text or "").strip()
-                    if v:
-                        parts.append(v)
-            if parts:
-                subjects.append(" -- ".join(parts))
+    for df in r.dfs("600", "601", "602", "604", "605", "606", "607", "608"):
+        parts = [(sf.text or "").strip() for sf in df
+                 if _local(sf.tag) == "subfield" and sf.get("code") in _HEADING_CODES]
+        heading = " -- ".join(_clean(p) for p in parts if p)
+        if heading:
+            subjects.append(heading)
+    keywords = [_clean(v) for v in r.all("610", "a")]
+    classification = [f"Dewey {v}" for v in r.all("676", "a")]
+    for df in r.dfs("686"):
+        v, src = _sub1(df, "a"), _sub1(df, "2")
+        if v:
+            classification.append(f"{src} {v}" if src else v)
+    return _dedupe(subjects), _dedupe([k for k in keywords if k]), _dedupe(classification)
 
-    sudoc_url = f"https://www.sudoc.fr/{ppn}" if ppn else None
 
-    return {
-        # Ancres d'identité communes à tous les connecteurs du dépôt.
-        # `ppn` / `sudoc_url` restent exposés sous leur nom Sudoc d'origine.
-        "source":           "sudoc",
-        "id":               ppn,
-        "url":              sudoc_url,
-        "ppn":              ppn,
-        "title":            title,
-        # `authors` expose en priorité les auteurs personnes physiques ;
-        # si aucun, repli sur les collectivités auteurs.
-        "authors":          authors if authors else corp_authors,
-        "personal_authors": authors,
-        "corporate_authors":corp_authors,
-        "year":             year,
-        "publisher":        _first(record, "210", "c"),
-        "pub_place":        _first(record, "210", "a"),
-        "language":         _first(record, "101", "a"),
-        "isbn":             _first(record, "010", "a"),
-        "issn":             _first(record, "011", "a"),
-        "thesis":           thesis,
-        "subjects":         subjects,
-        "series":           _first(record, "410", "t"),
-        "physical_desc":    _first(record, "215", "a"),
-        "notes":            (_subfields(record, "300", "a") +
-                             _subfields(record, "320", "a")) or None,
-        "urls":             _subfields(record, "856", "u") or None,
-        "sudoc_url":        sudoc_url,
+_LEADER_TYPES = {"a": "texte", "b": "manuscrit", "c": "partition", "d": "partition",
+                 "e": "carte", "f": "carte", "g": "vidéo", "i": "son", "j": "musique",
+                 "k": "image", "l": "ressource électronique", "m": "multimédia", "r": "objet"}
+
+
+def _doc_type(r: _Rec, is_thesis: bool) -> str:
+    if is_thesis:
+        return "thèse"
+    lead6 = r.leader[6:7]
+    lead7 = r.leader[7:8]
+    electronic = lead6 == "l" or bool(r.dfs("135")) or "ceb" in r.all("183", "a")
+    if lead7 == "a":
+        return "article"
+    if lead7 in ("s", "c"):
+        return "périodique / collection" + (" électronique" if electronic else "")
+    if lead6 in ("a", "l"):
+        return "livre électronique" if electronic else "livre"
+    return _LEADER_TYPES.get(lead6, "document")
+
+
+def _thesis(r: _Rec) -> dict | None:
+    df = (r.dfs("328") or [None])[0]
+    if df is None:
+        return None
+    t = {"type": _sub1(df, "b"), "discipline": _sub1(df, "c"),
+         "institution": _sub1(df, "e"), "year": _sub1(df, "d")}
+    if not any(t.values()):
+        t["note"] = _sub1(df, "a")
+    return {k: v for k, v in t.items() if v}
+
+
+def _compact(d: dict) -> dict:
+    return {k: v for k, v in d.items() if v not in (None, "", [], {})}
+
+
+def _format_record(record: ET.Element, *, full: bool = False) -> dict:
+    """
+    Convertit une notice UNIMARC XML en dict compact (champs vides omis).
+
+    `full=False` (pages de résultats) tronque le résumé et les listes de sujets ;
+    `full=True` (lookup_by_ppn) rend tout, notes et description physique comprises.
+    """
+    r = _Rec(record)
+    ppn = r.ctrl.get("001")
+    # 029 $b : numéro national de thèse (année, code établissement, numéro).
+    nnt = next((v.upper() for df in r.dfs("029") for v in _sub(df, "b")
+                if re.fullmatch(r"\d{4}[A-Za-z]{4}[A-Za-z0-9]{4}", v)), None)
+    thesis = _thesis(r)
+    publisher, place, date_text = _publication(r)
+    authors, contributors, orgs = _people(r)
+    subjects, keywords, classification = _subjects(r)
+    doi = None
+    for df in r.dfs("017"):
+        if (_sub1(df, "2") or "").lower() == "doi" or df.get("ind1") == "7":
+            doi = _sub1(df, "a")
+            if doi:
+                break
+    abstracts = r.all("330", "a")
+    abstract = "\n\n".join(abstracts) if abstracts else None
+    if abstract and not full and len(abstract) > ABSTRACT_CAP:
+        abstract = abstract[:ABSTRACT_CAP].rsplit(" ", 1)[0] + " […]"
+    series = r.first(("225", "410"), "a") or r.first("410", "t")
+
+    out: dict[str, Any] = {
+        "ppn": ppn,
+        "url": f"https://www.sudoc.fr/{ppn}" if ppn else None,
+        "doc_type": _doc_type(r, thesis is not None or nnt is not None),
+        "title": _title(r),
+        "other_titles": _dedupe([_clean(v) for v in r.all("510", "a") + r.all("541", "a")]),
+        "authors": authors,
+        "contributors": contributors,
+        "organizations": orgs,
+        "year": _year(r, date_text),
+        "publisher": publisher,
+        "place": place,
+        "language": _dedupe(r.all("101", "a")),
+        "isbn": _dedupe(r.all("010", "a")),
+        "issn": r.first("011", "a"),
+        "doi": doi,
+        "nnt": nnt,
+        "theses_fr_url": f"https://theses.fr/{nnt}" if nnt else None,
+        "thesis": thesis,
+        "series": _clean(series) if series else None,
+        "abstract": abstract,
+        "subjects": subjects if full else subjects[:LIST_CAP],
+        "keywords": keywords if full else keywords[:LIST_CAP],
+        "classification": classification,
+        "urls": _dedupe(r.all("856", "u")),
     }
+    if full:
+        out["physical_description"] = r.first("215", "a")
+        out["notes"] = r.all("300", "a") + r.all("320", "a")
+    return _compact(out)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION : helpers SRU internes
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _get_total(encoded_query: str, *, trace: bool) -> tuple[int, list[dict]]:
-    """
-    Exécute une requête SRU avec maximumRecords=1 pour obtenir le nombre total
-    de notices correspondantes sans rapatrier les données.
-    """
-    url = _build_url(encoded_query, start_record=1, maximum_records=1)
-    root, tevents = _get_xml(url, trace=trace)
-    el = root.find(".//srw:numberOfRecords", namespaces=SRU_NS)
-    total = int(el.text) if el is not None and el.text else 0
-    return total, tevents
-
-
-def _fetch_page(
-    encoded_query: str,
-    *,
-    start: int,
-    batch: int,
-    trace: bool,
-) -> tuple[list[dict], list[dict]]:
-    """
-    Rapatrie une page de résultats SRU et retourne les notices formatées.
-    Chaque notice UNIMARC est extraite, parsée et convertie en dict normalisé.
-    """
-    url = _build_url(encoded_query, start_record=start, maximum_records=batch)
-    root, tevents = _get_xml(url, trace=trace)
-    records: list[dict] = []
-    for srw_rec in root.findall(".//srw:record", namespaces=SRU_NS):
-        rd = srw_rec.find("./srw:recordData", namespaces=SRU_NS)
+def _records(root: ET.Element, *, full: bool = False) -> list[dict]:
+    out = []
+    for srw_rec in root.iter(f"{SRW}record"):
+        rd = srw_rec.find(f"{SRW}recordData")
         if rd is None:
             continue
         unimarc = _unimarc_root(rd)
         if unimarc is not None:
-            records.append(_format_record(unimarc))
-    return records, tevents
+            out.append(_format_record(unimarc, full=full))
+    return out
 
 
-def _apply_limitations(query: str, limitations: list[str]) -> str:
+# ══════════════════════════════════════════════════════════════════════════════
+# SECTION : aide en cas de zéro résultat
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SECTION : regroupement des éditions
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _work_key(rec: dict) -> tuple[str, str]:
+    """Clé d'œuvre : début du titre propre et nom du premier auteur, normalisés."""
+    title = (rec.get("title") or "").split(" : ")[0].split(". ")[0]
+    title = re.sub(r"[^a-z0-9 ]", " ", _strip_accents(title).lower())
+    title = " ".join(title.split()[:8])
+    people = rec.get("authors") or rec.get("organizations") or []
+    author = _strip_accents(people[0]["name"].split(",")[0]).lower() if people else ""
+    return title, author
+
+
+def _group_editions(records: list[dict]) -> list[dict]:
     """
-    Combine la requête principale avec les limitations Sudoc (TDO, LAN/LAI,
-    PAY/PAI, APU) en les reliant par `and`.
-
-    Les limitations ne peuvent pas exister seules dans une requête SRU Sudoc :
-    elles doivent toujours être accompagnées d'au moins un index de recherche.
+    Regroupe dans une page les notices d'une même œuvre (même titre propre, même
+    premier auteur) : imprimé et électronique, rééditions, réimpressions. La
+    première notice reste ; les autres sont résumées dans `other_editions`.
+    Les thèses ne sont jamais regroupées avec autre chose qu'une thèse.
     """
-    if not limitations:
-        return query
-    return query + " and " + " and ".join(limitations)
+    groups: dict[tuple, dict] = {}
+    out: list[dict] = []
+    for rec in records:
+        title, author = _work_key(rec)
+        if not title:
+            out.append(rec)
+            continue
+        key = (title, author, rec.get("doc_type") == "thèse")
+        head = groups.get(key)
+        if head is None:
+            groups[key] = rec
+            out.append(rec)
+        else:
+            head.setdefault("other_editions", []).append(_compact({
+                "ppn": rec.get("ppn"), "doc_type": rec.get("doc_type"),
+                "year": rec.get("year"), "publisher": rec.get("publisher")}))
+    return out
+
+
+def _strip_accents(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.combining(c))
+
+
+def _filtered(*filters: Any) -> bool:
+    return any(f not in (None, "") for f in filters)
+
+
+def _zero_hint(query: str, filtered: bool) -> str:
+    """Pistes concrètes pour élargir une requête sans résultat."""
+    tips: list[str] = []
+    if _strip_accents(query) != query:
+        tips.append(f"retirer les accents (sans accent, le Sudoc trouve les deux formes) : "
+                    f"{_strip_accents(query)}")
+    for key in dict.fromkeys(_index_keys(query)):
+        if key in PHRASE_INDEXES:
+            tips.append(f"`{key}` est un index phrase qui exige la forme exacte : tronquer "
+                        f"(`{key}=debut*`), vérifier la forme avec scan_index(index_key=\"{key}\"), "
+                        f"ou passer à l'index mot `{WORD_FALLBACK[key]}`")
+    if '"' in query:
+        tips.append("retirer les guillemets (l'expression exacte est très restrictive)")
+    words = re.sub(r'"[^"]*"|\b\w{3}\s*=|\b(and|or|not)\b', " ", query, flags=re.I).split()
+    if len(words) > 3:
+        tips.append("garder 2 ou 3 mots significatifs, ou relier des synonymes par `or`")
+    if filtered:
+        tips.append("relâcher les filtres (doc_type, language, country, années)")
+    tips.append("chercher dans tous les mots (`tou=`) ou en anglais (`msa=`), ou tronquer (`mot*`)")
+    return "Aucune notice. Pistes : " + " ; ".join(tips) + "."
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -558,18 +803,23 @@ def _apply_limitations(query: str, limitations: list[str]) -> str:
 mcp = FastMCP(
     name="sudoc-sru",
     instructions=(
-        "Connecteur Sudoc SRU — interroge le catalogue collectif des bibliothèques "
-        "de l'enseignement supérieur et de la recherche français (ABES). "
-        "Permet de rechercher des notices bibliographiques (livres, thèses, "
-        "périodiques, manuscrits, ressources électroniques…), de résoudre des "
-        "PPN ou ISBN, de compter des corpus, et d'explorer les index du catalogue."
+        "Sudoc : catalogue collectif des bibliothèques universitaires et de recherche "
+        "françaises (Abes). Il signale surtout des livres, des thèses (dont les thèses "
+        "anciennes et imprimées), des périodiques et des ressources électroniques ; il "
+        "contient très peu d'articles. Une absence de résultat dans le Sudoc ne veut donc "
+        "pas dire qu'un sujet n'a pas été étudié : complétez avec une base d'articles.\n"
+        "Méthode conseillée : 1) count_records pour calibrer la requête (élargir si 0, "
+        "affiner si des milliers) ; 2) search_sudoc pour lire les notices, page par page "
+        "avec `start` ; 3) lookup_by_ppn pour la notice complète (résumé entier, notes) ; "
+        "4) scan_index quand un nom de personne, de collectivité ou une vedette RAMEAU "
+        "doit être écrit sous sa forme exacte ; 5) get_holdings pour savoir quelles "
+        "bibliothèques possèdent un document. Écrire les termes sans accents. "
+        "`sort=\"date_desc\"` donne les plus récents d'abord ; `group_editions=true` "
+        "regroupe les éditions d'une même œuvre. "
+        "Les notices de thèse donnent un NNT et un lien theses.fr ; les personnes et "
+        "collectivités ont un PPN IdRef (`idref`)."
     ),
 )
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# SECTION : enveloppe de réponse
-# ══════════════════════════════════════════════════════════════════════════════
 
 SERVER_NAME = "sudoc-sru"
 
@@ -587,8 +837,7 @@ def _envelope(
 
     `results` est toujours un tableau et `error` toujours présent (null en cas de
     succès) : un agent lit une défaillance amont dans la charge utile au lieu
-    d'avoir à rattraper une erreur de protocole. `total_found` vaut null quand la
-    source ne sait pas compter.
+    d'avoir à rattraper une erreur de protocole. Les champs annexes vides sont omis.
     """
     items = list(results or [])
     out: dict = {
@@ -599,7 +848,7 @@ def _envelope(
         "results": items,
         "error": error,
     }
-    out.update(extra)
+    out.update({k: v for k, v in extra.items() if v not in (None, "", [])})
     return out
 
 
@@ -608,483 +857,319 @@ def _envelope(
 @mcp.tool
 def search_sudoc(
     query: str,
-    max_results: int = 15,
+    max_results: int = 10,
+    start: int = 1,
     doc_type: str | None = None,
     language: str | None = None,
-    lang_major: str | None = None,
     country: str | None = None,
-    country_major: str | None = None,
     year_from: int | None = None,
     year_to: int | None = None,
-    year_exact: int | None = None,
+    sort: str | None = None,
+    group_editions: bool = False,
 ) -> dict:
     """
-    Recherche dans le catalogue Sudoc via le service SRU de l'Abes.
+    Recherche des notices dans le catalogue Sudoc (livres, thèses, périodiques,
+    ressources électroniques ; très peu d'articles).
 
-    Retourne une liste de notices bibliographiques normalisées (titre, auteurs,
-    année, éditeur, langue, ISBN/ISSN, sujets, note de thèse, URL Sudoc…).
+    Chaque notice donne : ppn, url, doc_type, title, authors et contributors
+    (avec leur fonction, ex. « directeur de thèse », et leur PPN IdRef), year,
+    publisher, language, isbn, doi, nnt et theses_fr_url pour une thèse, thesis
+    (type, discipline, établissement, année), abstract (tronqué à 600 caractères,
+    texte complet avec lookup_by_ppn), subjects (RAMEAU), keywords, classification.
+    Les champs vides sont omis. `next_start` donne la valeur de `start` pour la page
+    suivante ; il est absent sur la dernière page.
 
-    ─── Syntaxe de requête ────────────────────────────────────────────────────
+    Syntaxe : `index=terme`, l'encodage SRU est fait par le serveur. Sans index, la
+    requête est cherchée dans tous les mots (tou=). Opérateurs `and` (par défaut, ou
+    une simple espace), `or` (ou `|`), `not`, tous de même priorité et appliqués de
+    gauche à droite : parenthéser au besoin, ex. `(msu=bibliotheques or mti=bibliotheques)
+    and msu=numerique`. Plusieurs mots après un index restent dans cet index :
+    `mti=jardins japonais`. Troncature `*` en fin de mot : `mti=numeri*`. Expression
+    exacte entre guillemets : `res="humanites numeriques"`. Écrire sans accents :
+    le Sudoc trouve alors les formes accentuées et non accentuées.
 
-    Utiliser la syntaxe naturelle `index=terme`. L'encodage SRU (%3D etc.)
-    est appliqué automatiquement.
-
-    Opérateurs booléens, de priorité égale, exécutés de gauche à droite
-      AND  →  `and`, `+`, ou espace simple    (opérateur par défaut)
-      OR   →  `or` ou `|`
-      NOT  →  `not`
-    Parenthèses pour modifier la priorité : `pcp=pcdroit not (fgr=actes congres)`
-    Troncature : `*` en fin de terme  →  `mti=orthod*`, `nnt=2018perp*`
-    Expression exacte : guillemets  →  `tou="ocre jaune"`, `res="vers blancs"`
-
-    ─── Index disponibles ─────────────────────────────────────────────────────
-
-    Numéros — correspondance exacte
-      ppn   Numéro de notice Sudoc         ppn=070685045
-      isb   ISBN (avec ou sans tirets)     isb=9782070360246
-      isn   ISSN                           isn=2558-4278
-      num   Tous identifiants              num=DLV-20160831-5586
-      nnt   Numéro national de thèse       nnt=2018perp*
-      ocn   Numéro WorldCat                ocn=690860108
-      sou   Numéro source (corpus)         sou=star*
-      bqt   Code bouquet électronique      bqt=2014-110
-
-    Titre
-      mti   Mots du titre (index mot)      mti=jardins japonais
-      tco   Titre complet (phrase)         tco=oui-oui*
-      tab   Titre abrégé périodique (phrase) tab=nat*
-      col   Collection (mot)               col=dunod
-
-    Auteur
-      aut   Mots auteur (mot)              aut=lagerlof
-      per   Nom de personne (phrase)       per=eco,umberto  ou  per=eco*
-      org   Collectivité auteur (phrase)   org=insee  ou  org="insee rhone*"
-
-    Sujet
-      msu   Mots sujets français (mot)     msu=hominides
-      vma   Point d'accès sujet RAMEAU (phrase) vma=abricot*
-      fgr   Forme / Genre (mot)            fgr=actes congres
-      msa   Mots sujets anglais (mot)      msa=apricot*
-      mee   Sujet MeSH anglais (mot)       mee=antivir*
-
-    Notes
-      nth   Note de thèse (mot)            nth=biophysique and lyon
-      res   Résumé / sommaire (mot)        res="vers blancs"
-      lva   Note livre ancien (mot)        lva=memoires
-      fir   Source de financement (mot)    fir=labx
-      rec   Note de récompense (mot)       rec=award*
-
-    Exemplaires / holdings
-      rbc   Numéro RCR de bibliothèque     rbc=840079901
-      pcp   Plan de Conservation Partagée  pcp=pcdroit
-      rpc   Reliure / Provenance           rpc="armes de Dominique*"
-      cot   Cote d'exemplaire (phrase)     cot="839.73 EKM"  ou  cot=839.7*
-
-    Général
-      tou   Tous les mots                  tou="ocre jaune"
-      edi   Éditeur (mot)                  edi=gallimard
-
-    ─── Index de type phrase ──────────────────────────────────────────────────
-
-    Les index de type phrase (tco, tab, per, org, vma, cot) exigent la forme
-    complète et normalisée du terme. En cas de doute, utiliser la troncature
-      per=lagerlof*     au lieu de  per=lagerlof,Selma
-      org="insee rhone*"  au lieu de  org="insee rhone-alpes"
-
-    Pour l'index `per`, la virgule entre nom et prénom est encodée
-    automatiquement : passer `per=eco,umberto` suffit.
-
-    ─── Remarque sur les accents ──────────────────────────────────────────────
-
-    Rechercher sans accents donne plus de résultats : le Sudoc cherche alors
-    les formes accentuées ET non accentuées. Exemple : `mti=memoires` >
-    `mti=mémoires`.
+    Index utiles pour une revue de littérature (type mot sauf mention) : tou (tous
+    les mots), mti (mots du titre), res (résumé, sommaire), msu (sujets en français),
+    msa (sujets en anglais), vma (vedette RAMEAU, phrase), aut (mots auteur), per
+    (nom de personne, phrase : `per=eco,umberto` ou `per=eco*`), org (collectivité,
+    phrase), nth (note de thèse : discipline, établissement, ex. `nth=sociologie and
+    lyon`), edi (éditeur), col (collection), fgr (forme/genre, ex. `fgr=actes congres`),
+    mee (MeSH anglais), fir (financement), rec (récompense). Identifiants : ppn, isb,
+    isn, doi, nnt, ocn, num, sou. Exemplaires : rbc (RCR de bibliothèque), pcp, rpc,
+    bqt, cot (cote, phrase). Un index phrase (tco, tab, per, org, vma, cot) exige la
+    forme exacte du catalogue : tronquer ou vérifier avec scan_index. Un terme égal à
+    une clé d'index s'écrit entre guillemets : `mti="col" and galibier`.
 
     Args:
-        query: Requête SRU en syntaxe naturelle. Exemples :
-               "mti=jardins and japonais"
-               "aut=lagerlof and mti=troll"
-               "nth=biophysique and lyon"
-               "vma=abricot* or msa=apricot*"
-               "pcp=pcdroit not (fgr=actes congres)"
-               "rbc=840079901 and sou=star*"
-               "per=eco,umberto"  (index phrase, virgule encodée auto)
-               "tou=\\"ocre jaune\\""  (expression exacte)
-
-        max_results: Nombre maximum de notices à retourner (défaut 15, max 1000).
-                     La pagination interne est gérée automatiquement par paliers
-                     de 100 avec un délai de courtoisie de 200 ms entre pages.
-
-        doc_type: Code TDO (type de document) :
-                  a=articles  b=monographies imprimées  f=manuscrits
-                  g=enreg. sonores musicaux  i=images fixes  k=cartes
-                  m=partitions  n=enreg. sonores non musicaux
-                  o=monographies électroniques  t=périodiques et collections
-                  v=documents audiovisuels  x=objets/multimédia
-                  y=thèses (imprimées et électroniques)
-
-        language: Code langue ISO 639-2/3 pour l'index LAI (toutes langues
-                  sauf les 10 majeures).
-                  Exemples : "dan" (danois), "ara" (arabe), "jpn" (japonais),
-                  "swe" (suédois), "por" (portugais — utiliser lang_major).
-
-        lang_major: Code LAN pour les 10 langues majeures uniquement :
-                    ger eng spa fre ita lat dut pol por rus
-                    NE PAS combiner avec `language` pour la même langue.
-
-        country: Code pays ISO 3166 pour l'index PAI (tous pays sauf les 11
-                 majeurs).
-                 Exemples : "se" (Suède), "jp" (Japon), "br" (Brésil).
-
-        country_major: Code PAY pour les 11 pays majeurs uniquement :
-                       de be ca es us fr it nl gb ru ch
-                       NE PAS combiner avec `country` pour le même pays.
-
-        year_from: Borne inférieure inclusive sur l'année de publication (APU>=).
-
-        year_to: Borne supérieure inclusive sur l'année de publication (APU<=).
-
-        year_exact: Année de publication exacte (APU=). Écrase year_from/year_to.
-
-    Returns:
-        {
-          "source": "sudoc-sru",    # connecteur qui a répondu
-          "command": "search_sudoc",
-          "total_found": int,       # total dans le Sudoc (peut dépasser returned)
-          "returned": int,          # notices dans cette réponse
-          "error": str | null,      # null en cas de succès
-          "query_used": str,        # requête complète avec limitations
-          "results": [
-            {
-              "source": "sudoc",
-              "id": str,            # = ppn, ancre d'identité commune
-              "url": str,           # = sudoc_url, https://www.sudoc.fr/<ppn>
-              "ppn": str,           # identifiant Sudoc (lien : sudoc.fr/<ppn>)
-              "title": str | null,
-              "authors": list[str], # "Nom, Prénom" — personnes en priorité,
-                                    # collectivités en repli
-              "personal_authors": list[str],
-              "corporate_authors": list[str],
-              "year": int | null,
-              "publisher": str | null,
-              "pub_place": str | null,
-              "language": str | null,   # code ISO 639-2
-              "isbn": str | null,
-              "issn": str | null,
-              "thesis": {           # null si non applicable
-                "type": str | null,
-                "discipline": str | null,
-                "institution": str | null,
-                "year": str | null
-              },
-              "subjects": list[str],    # vedettes RAMEAU / MeSH
-              "series": str | null,
-              "physical_desc": str | null,
-              "notes": list[str] | null,
-              "urls": list[str] | null,
-              "sudoc_url": str          # https://www.sudoc.fr/<ppn>
-            }
-          ]
-        }
+        query: Requête, ex. "mti=intelligence artificielle and msu=bibliotheques",
+            "res=\\"science ouverte\\" or msu=science ouverte", "per=bourdieu,pierre".
+        max_results: Notices par page, 1 à 50 (défaut 10).
+        start: Rang de la première notice (1 = début ; reprendre `next_start`).
+        doc_type: Type de document (limitation TDO). Code ou nom : y ou "these",
+            b ou "livre", o ou "ebook", t ou "periodique", a ou "article", f, g, i,
+            k, m, n, v, x.
+        language: Langue du document, code ISO 639-2 à 3 lettres : fre, eng, ger,
+            spa, ita, ara, jpn… (le serveur choisit l'index LAN ou LAI).
+        country: Pays de publication, code ISO 3166 à 2 lettres : fr, de, us, jp…
+            (le serveur choisit l'index PAY ou PAI).
+        year_from: Année de publication minimale, incluse.
+        year_to: Année de publication maximale, incluse (égale à year_from pour
+            une seule année).
+        sort: Ordre des résultats : "relevance" (pertinence), "date_desc" (plus
+            récents d'abord), "date_asc", "title", "author". Sans valeur : ordre
+            par défaut du catalogue.
+        group_editions: true pour regrouper, dans la page, les notices d'une même
+            œuvre (imprimé et électronique, rééditions) : la première reste, les
+            autres sont listées dans son champ `other_editions`.
     """
-    trace = TRACE_DEFAULT
-    trace_events: list[dict] = []
-
-    # ── Construction des limitations ─────────────────────────────────────────
-    # Chaque limitation est exprimée comme une clause SRU naturelle (non encore
-    # encodée). L'encodage global est appliqué une seule fois par _encode_query.
-    limitations: list[str] = []
-
-    if doc_type:
-        limitations.append(f"tdo={doc_type}")
-
-    # LAN (10 langues majeures) a priorité sur LAI (toutes autres langues).
-    if lang_major:
-        limitations.append(f"lan={lang_major}")
-    elif language:
-        limitations.append(f"lai={language}")
-
-    # PAY (11 pays majeurs) a priorité sur PAI (tous autres pays).
-    if country_major:
-        limitations.append(f"pay={country_major}")
-    elif country:
-        limitations.append(f"pai={country}")
-
-    # Dates : year_exact écrase la plage, la plage utilise le raccourci SRU
-    # (apu=1995-2000) quand les deux bornes sont présentes.
-    if year_exact is not None:
-        limitations.append(f"apu={year_exact}")
-    else:
-        if year_from is not None and year_to is not None:
-            limitations.append(f"apu={year_from}-{year_to}")
-        elif year_from is not None:
-            limitations.append(f"apu=>={year_from}")
-        elif year_to is not None:
-            limitations.append(f"apu=<={year_to}")
-
-    full_query = _apply_limitations(query, limitations)
-    encoded    = _encode_query(full_query)
-
-    # ── Compte total ──────────────────────────────────────────────────────────
+    trace: list[dict] | None = [] if TRACE_DEFAULT else None
+    full_query, err, notes = _build_query(
+        query, doc_type=doc_type, language=language, country=country,
+        year_from=year_from, year_to=year_to)
+    if err:
+        return _envelope("search_sudoc", error=err, query_used=query)
+    sort = (sort or "").strip().lower() or None
+    if sort and sort not in SORT_KEYS:
+        return _envelope("search_sudoc", query_used=full_query, error=(
+            f"sort inconnu : '{sort}'. Valeurs : {', '.join(SORT_KEYS)}."))
+    size = max(1, min(int(max_results), MAX_PAGE))
+    start = max(1, int(start))
     try:
-        total, t = _get_total(encoded, trace=trace)
-    except (RuntimeError, httpx.HTTPError, ET.ParseError) as e:
-        return _envelope("search_sudoc", error=str(e), query_used=full_query)
-    trace_events.extend(t)
-
+        root = _get_xml(_search_url(full_query, start=start, maximum=size, sort=sort), trace)
+    except SruError as e:
+        return _envelope("search_sudoc", error=str(e), query_used=full_query, trace=trace)
+    total = _total(root)
+    records = _records(root)
+    fetched = len(records)
+    if group_editions and records:
+        records = _group_editions(records)
+        if len(records) < fetched:
+            notes.append(f"{fetched - len(records)} notice(s) regroupée(s) avec une autre "
+                         "édition de la même œuvre (champ other_editions).")
+    hint = None
     if total == 0:
-        out = _envelope("search_sudoc", query_used=full_query,
-                        error=f"Aucune notice Sudoc pour : '{full_query}'")
-        if trace:
-            out["trace"] = trace_events
-        return out
-
-    # ── Pagination ────────────────────────────────────────────────────────────
-    to_fetch   = min(max_results, total, 1000)
-    batch_size = min(100, to_fetch)
-    records: list[dict] = []
-
-    for start in range(1, to_fetch + 1, batch_size):
-        this_batch = min(batch_size, to_fetch - len(records))
-        try:
-            page, t = _fetch_page(encoded, start=start, batch=this_batch, trace=trace)
-        except (RuntimeError, httpx.HTTPError, ET.ParseError) as e:
-            # Pagination partielle : on rend ce qui a été collecté, et la cause.
-            out = _envelope("search_sudoc", records, total_found=total,
-                            query_used=full_query, error=str(e))
-            if trace:
-                out["trace"] = trace_events
-            return out
-        trace_events.extend(t)
-        records.extend(page)
-        if len(records) >= to_fetch:
-            break
-        time.sleep(0.2)  # délai de courtoisie entre pages
-
-    out = _envelope("search_sudoc", records, total_found=total,
-                    query_used=full_query)
-    if trace:
-        out["trace"] = trace_events
-    return out
+        hint = _zero_hint(query, _filtered(doc_type, language, country, year_from, year_to))
+    elif not records and start > total:
+        hint = f"start ({start}) dépasse le nombre de résultats ({total})."
+    nxt = start + fetched
+    return _envelope(
+        "search_sudoc", records, total_found=total,
+        query_used=full_query,
+        next_start=nxt if fetched and nxt <= total else None,
+        notes=notes, hint=hint, trace=trace,
+    )
 
 
 # ── Tool 2 : lookup_by_ppn ────────────────────────────────────────────────────
 
+_PPN = re.compile(r"^\d{8}[\dXx]$")
+
+
 @mcp.tool
-def lookup_by_ppn(ppn: str) -> dict:
+def lookup_by_ppn(ppn: str | list[str]) -> dict:
     """
-    Récupère une notice Sudoc par son PPN (Pica Production Number).
+    Notice(s) Sudoc complète(s) à partir du PPN, l'identifiant de notice
+    (https://www.sudoc.fr/<PPN>, champ `ppn` des résultats de search_sudoc).
 
-    Le PPN est l'identifiant unique d'une notice dans le catalogue Sudoc.
-    Il figure dans l'URL de la notice : https://www.sudoc.fr/<PPN>
-    Il est également retourné dans le champ `ppn` des résultats de search_sudoc.
-
-    Utiliser cet outil quand on dispose déjà de l'identifiant exact (par exemple
-    après un search_sudoc ou une recherche manuelle sur sudoc.fr).
+    Rend tout ce que donne search_sudoc, sans troncature (résumé entier, tous les
+    sujets), plus la description physique et les notes. Accepte jusqu'à 50 PPN en
+    un appel, utile pour vérifier une bibliographie. Les PPN introuvables sont
+    listés dans `not_found`.
 
     Args:
-        ppn: PPN Sudoc, ex. "070685045". Chiffres uniquement, sans espaces.
-
-    Returns:
-        {
-          "source": "sudoc-sru", "command": "lookup_by_ppn",
-          "total_found": 1, "returned": 1, "error": null,
-          "results": [ <notice normalisée — même schéma que search_sudoc> ]
-        }
-        Ou si le PPN n'existe pas :
-        {
-          "source": "sudoc-sru", "command": "lookup_by_ppn",
-          "total_found": 0, "returned": 0, "results": [],
-          "error": "PPN not found in Sudoc: '...'"
-        }
+        ppn: Un PPN ("070685045") ou une liste de PPN. 9 caractères : 8 chiffres
+            puis un chiffre ou X. Plusieurs PPN peuvent aussi être séparés par des
+            virgules ou des espaces.
     """
-    trace = TRACE_DEFAULT
-    encoded = _encode_query(f"ppn={ppn}")
-    url = _build_url(encoded, start_record=1, maximum_records=1)
+    trace: list[dict] | None = [] if TRACE_DEFAULT else None
+    raw = ppn if isinstance(ppn, list) else re.split(r"[\s,;]+", ppn or "")
+    wanted = _dedupe([p.strip().upper() for p in raw if p and p.strip()])
+    if not wanted:
+        return _envelope("lookup_by_ppn", error="Aucun PPN fourni.")
+    bad = [p for p in wanted if not _PPN.match(p)]
+    if bad:
+        return _envelope("lookup_by_ppn", error=(
+            f"PPN invalide(s) : {', '.join(bad)}. Un PPN fait 9 caractères : 8 chiffres "
+            "puis un chiffre ou X (ex. 070685045, 02750806X)."))
+    if len(wanted) > MAX_PPN_BATCH:
+        return _envelope("lookup_by_ppn",
+                         error=f"{len(wanted)} PPN : {MAX_PPN_BATCH} au plus par appel.")
+    query = " or ".join(f"ppn={p}" for p in wanted)
     try:
-        root, tevents = _get_xml(url, trace=trace)
-    except (RuntimeError, httpx.HTTPError, ET.ParseError) as e:
-        return _envelope("lookup_by_ppn", error=str(e))
-
-    result: dict | None = None
-    for srw_rec in root.findall(".//srw:record", namespaces=SRU_NS):
-        rd = srw_rec.find("./srw:recordData", namespaces=SRU_NS)
-        if rd is not None:
-            unimarc = _unimarc_root(rd)
-            if unimarc is not None:
-                result = _format_record(unimarc)
-                break
-
-    if result:
-        out = _envelope("lookup_by_ppn", [result], total_found=1)
-    else:
-        out = _envelope("lookup_by_ppn",
-                        error=f"PPN not found in Sudoc: '{ppn}'")
-    if trace:
-        out["trace"] = tevents
-    return out
+        root = _get_xml(_search_url(query, maximum=len(wanted)), trace)
+    except SruError as e:
+        return _envelope("lookup_by_ppn", error=str(e), trace=trace)
+    found = {r.get("ppn", "").upper(): r for r in _records(root, full=True)}
+    results = [found[p] for p in wanted if p in found]
+    missing = [p for p in wanted if p not in found]
+    return _envelope(
+        "lookup_by_ppn", results, total_found=len(results),
+        error=None if results else f"PPN introuvable(s) dans le Sudoc : {', '.join(missing)}",
+        not_found=missing if results else None, trace=trace,
+    )
 
 
 # ── Tool 3 : lookup_by_isbn ───────────────────────────────────────────────────
 
+def _isbn_variants(isbn: str) -> list[str] | None:
+    """L'ISBN normalisé, plus sa forme ISBN-10 ↔ ISBN-13 quand elle existe."""
+    s = re.sub(r"[\s-]", "", isbn).upper()
+    if re.fullmatch(r"\d{9}[\dX]", s):
+        core = "978" + s[:9]
+        check = (10 - sum((3 if i % 2 else 1) * int(c) for i, c in enumerate(core)) % 10) % 10
+        return [s, core + str(check)]
+    if re.fullmatch(r"\d{13}", s):
+        out = [s]
+        if s.startswith("978"):
+            core = s[3:12]
+            check = (11 - sum((10 - i) * int(c) for i, c in enumerate(core)) % 11) % 11
+            out.append(core + ("X" if check == 10 else str(check)))
+        return out
+    return None
+
+
 @mcp.tool
 def lookup_by_isbn(isbn: str) -> dict:
     """
-    Récupère les notices Sudoc correspondant à un ISBN (10 ou 13 chiffres).
-
-    Les tirets sont optionnels : "978-2-07-036024-5" et "9782070360245" donnent
-    le même résultat. Un ISBN peut correspondre à plusieurs notices dans le
-    Sudoc (éditions différentes, support imprimé et électronique, etc.).
-
-    Note : l'index ISB du Sudoc ne couvre que les monographies (livres).
-    Pour les ressources sérielles, utiliser l'index `isn` via search_sudoc.
+    Notices Sudoc d'un ISBN (livres). Tirets et espaces sont ignorés, et l'ISBN est
+    cherché sous ses deux formes (ISBN-10 et ISBN-13). Un même ISBN peut renvoyer
+    plusieurs notices (éditions, réimpressions, version électronique). Pour un
+    périodique, utiliser search_sudoc avec `isn=<ISSN>`.
 
     Args:
-        isbn: ISBN-10 ou ISBN-13, avec ou sans tirets.
-              Exemples : "978-2-07-036024-5", "2070360245", "9782070360245"
-
-    Returns:
-        {
-          "source": "sudoc-sru", "command": "lookup_by_isbn",
-          "total_found": int,
-          "returned": int,
-          "error": str | null,
-          "isbn_queried": str,      # ISBN tel que passé en paramètre
-          "results": [ <notices normalisées — même schéma que search_sudoc> ]
-        }
+        isbn: ISBN-10 ou ISBN-13, ex. "978-2-07-036024-5" ou "2070360245".
     """
-    trace = TRACE_DEFAULT
-    clean = isbn.replace("-", "")
-    encoded = _encode_query(f"isb={clean}")
-    url = _build_url(encoded, start_record=1, maximum_records=10)
+    trace: list[dict] | None = [] if TRACE_DEFAULT else None
+    variants = _isbn_variants(isbn or "")
+    if not variants:
+        return _envelope("lookup_by_isbn", isbn_queried=isbn, error=(
+            f"ISBN invalide : '{isbn}' (10 caractères dont un X final possible, ou 13 chiffres)."))
+    query = " or ".join(f"isb={v}" for v in variants)
     try:
-        root, tevents = _get_xml(url, trace=trace)
-    except (RuntimeError, httpx.HTTPError, ET.ParseError) as e:
-        return _envelope("lookup_by_isbn", error=str(e), isbn_queried=isbn)
-
-    count_el = root.find(".//srw:numberOfRecords", namespaces=SRU_NS)
-    total    = int(count_el.text) if count_el is not None and count_el.text else 0
-
-    records: list[dict] = []
-    for srw_rec in root.findall(".//srw:record", namespaces=SRU_NS):
-        rd = srw_rec.find("./srw:recordData", namespaces=SRU_NS)
-        if rd is not None:
-            unimarc = _unimarc_root(rd)
-            if unimarc is not None:
-                records.append(_format_record(unimarc))
-
-    out = _envelope(
-        "lookup_by_isbn", records,
-        total_found=total,
-        isbn_queried=isbn,
-        error=None if records else f"Aucune notice Sudoc pour l'ISBN '{isbn}'",
+        root = _get_xml(_search_url(query, maximum=20), trace)
+    except SruError as e:
+        return _envelope("lookup_by_isbn", error=str(e), isbn_queried=isbn, trace=trace)
+    records = _records(root)
+    return _envelope(
+        "lookup_by_isbn", records, total_found=_total(root),
+        isbn_queried=isbn, query_used=query,
+        error=None if records else f"Aucune notice Sudoc pour l'ISBN '{isbn}'.",
+        trace=trace,
     )
-    if trace:
-        out["trace"] = tevents
-    return out
 
 
 # ── Tool 4 : count_records ────────────────────────────────────────────────────
 
 @mcp.tool
-def count_records(query: str) -> dict:
+def count_records(
+    query: str,
+    doc_type: str | None = None,
+    language: str | None = None,
+    country: str | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+) -> dict:
     """
-    Retourne le nombre total de notices correspondant à une requête SRU,
-    sans rapatrier les données (une seule requête HTTP, maximumRecords=1).
+    Nombre de notices qui répondent à une requête, sans les rapatrier : pour
+    calibrer une requête avant search_sudoc (élargir si 0, affiner si des milliers),
+    ou comparer des formulations et la répartition par période ou type de document.
 
-    Utiliser cet outil pour
-    - Estimer la taille d'un corpus avant un search_sudoc avec max_results élevé.
-    - Valider qu'une requête donne des résultats avant de la construire
-      davantage.
-    - Comparer la couverture de différentes stratégies de recherche.
-
-    Accepte exactement la même syntaxe de requête que search_sudoc — mêmes
-    index, mêmes opérateurs, même troncature. Différence : les limitations
-    (tdo, lan, lai, pay, pai, apu) ne sont pas des paramètres ici, elles
-    doivent être écrites dans `query`.
-
-    ─── Syntaxe de requête ────────────────────────────────────────────────────
-
-    Syntaxe naturelle `index=terme` ; l'encodage SRU (%3D etc.) est appliqué
-    automatiquement.
-    Opérateurs, de priorité égale, exécutés de gauche à droite
-      AND → `and`, `+`, ou espace (défaut)   OR → `or` ou `|`   NOT → `not`
-    Parenthèses pour modifier la priorité : `pcp=pcdroit not (fgr=actes congres)`
-    Troncature : `*` en fin de terme → `mti=orthod*`, `nnt=2018perp*`
-    Expression exacte : guillemets → `tou="ocre jaune"`
-
-    Limitations (à écrire dans `query`, toujours combinées en AND ; une requête
-    ne peut pas contenir que des limitations)
-      tdo  type de document : a=articles b=monographies imprimées f=manuscrits
-           g=enreg. sonores musicaux i=images fixes k=cartes m=partitions
-           n=enreg. sonores non musicaux o=monographies électroniques
-           t=périodiques et collections v=audiovisuel x=objets/multimédia
-           y=thèses
-      lan  10 langues majeures : ger eng spa fre ita lat dut pol por rus
-      lai  autres langues (ISO 639-2/3) : dan ara jpn swe…
-      pay  11 pays majeurs : de be ca es us fr it nl gb ru ch
-      pai  autres pays (ISO 3166) : se jp br…
-      apu  année de publication : `apu=2004`, `apu=1995-2000`, `apu=>=2010`,
-           `apu=<=1999`
-
-    ─── Index disponibles ─────────────────────────────────────────────────────
-
-    Numéros    ppn (notice Sudoc) · isb (ISBN) · isn (ISSN) · num (tous
-               identifiants) · nnt (n° national de thèse) · ocn (WorldCat)
-               · sou (n° de corpus source) · bqt (bouquet électronique)
-    Titre      mti (mots du titre) · tco (titre complet, phrase) · tab (titre
-               abrégé de périodique, phrase) · col (collection)
-    Auteur     aut (mots auteur) · per (personne, phrase : "nom,prénom")
-               · org (collectivité, phrase)
-    Sujet      msu (sujets français) · vma (point d'accès RAMEAU, phrase)
-               · fgr (forme / genre) · msa (sujets anglais) · mee (MeSH anglais)
-    Notes      nth (note de thèse) · res (résumé) · lva (livre ancien)
-               · fir (financement) · rec (récompense)
-    Exemplaire rbc (RCR de bibliothèque) · pcp (plan de conservation partagée)
-               · rpc (reliure / provenance) · cot (cote, phrase)
-    Général    tou (tous les mots) · edi (éditeur)
-
-    Les index de type phrase (tco, tab, per, org, vma, cot) exigent la forme
-    complète et normalisée du terme, ou une troncature : `per=eco*`. Chercher
-    sans accents ramène les formes accentuées ET non accentuées.
+    Même syntaxe et mêmes filtres que search_sudoc (voir sa description pour les
+    index et les opérateurs).
 
     Args:
-        query: Requête SRU en syntaxe naturelle.
-               Exemples :
-               "aut=zola"
-               "pcp=pcmed and tdo=t"
-               "edi=gallimard and lan=fre and apu=2000-2023"
-               "nth=toulouse and mti=intelligence artificielle and tdo=y"
-
-    Returns:
-        {
-          "source": "sudoc-sru", "command": "count_records",
-          "total_found": int,   # nombre total de notices correspondantes
-          "returned":    0,     # cet outil ne rapatrie aucune notice
-          "results":     [],    # toujours un tableau, ici toujours vide
-          "error":       str | null,
-          "query":       str,   # requête passée en entrée
-          "url_used":    str    # URL SRU effectivement exécutée (debug)
-        }
+        query: Requête, ex. "msu=humanites numeriques".
+        doc_type: Type de document, code TDO ou nom (y/"these", b/"livre"…).
+        language: Code langue ISO 639-2 (fre, eng…).
+        country: Code pays ISO 3166 (fr, de…).
+        year_from: Année de publication minimale, incluse.
+        year_to: Année de publication maximale, incluse.
     """
-    trace = TRACE_DEFAULT
-    encoded  = _encode_query(query)
-    url      = _build_url(encoded, start_record=1, maximum_records=1)
+    trace: list[dict] | None = [] if TRACE_DEFAULT else None
+    full_query, err, notes = _build_query(
+        query, doc_type=doc_type, language=language, country=country,
+        year_from=year_from, year_to=year_to)
+    if err:
+        return _envelope("count_records", total_found=None, error=err, query_used=query)
     try:
-        root, tevents = _get_xml(url, trace=trace)
-    except (RuntimeError, httpx.HTTPError, ET.ParseError) as e:
-        return _envelope("count_records", error=str(e), query=query, url_used=url)
+        root = _get_xml(_search_url(full_query, maximum=1), trace)
+    except SruError as e:
+        return _envelope("count_records", total_found=None, error=str(e),
+                         query_used=full_query, trace=trace)
+    total = _total(root)
+    return _envelope(
+        "count_records", total_found=total, query_used=full_query, notes=notes,
+        hint=(_zero_hint(query, _filtered(doc_type, language, country, year_from, year_to))
+              if total == 0 else None),
+        trace=trace,
+    )
 
-    el    = root.find(".//srw:numberOfRecords", namespaces=SRU_NS)
-    total = int(el.text) if el is not None and el.text else 0
 
-    out = _envelope("count_records", total_found=total, query=query, url_used=url)
-    if trace:
-        out["trace"] = tevents
-    return out
+# ── Tool 5 : get_holdings ─────────────────────────────────────────────────────
+
+MULTIWHERE_URL = "https://www.sudoc.fr/services/multiwhere/"
+HOLDINGS_CAP = 30   # bibliothèques détaillées par PPN
 
 
-# ── Tool 5 : scan_index ───────────────────────────────────────────────────────
+def _as_list(x: Any) -> list:
+    return x if isinstance(x, list) else ([] if x is None else [x])
+
+
+@mcp.tool
+def get_holdings(ppn: str | list[str]) -> dict:
+    """
+    Bibliothèques qui possèdent un document (localisations Sudoc), par PPN : nom
+    court et numéro RCR de chaque bibliothèque, via le service multiwhere de l'Abes.
+    Utile pour dire où consulter ou emprunter un ouvrage, ou mesurer sa diffusion
+    (nombre de bibliothèques). Un RCR se réutilise dans search_sudoc avec l'index
+    `rbc` (ex. `rbc=751052105 and msu=...`) pour se limiter au fonds d'une
+    bibliothèque. Les ressources en ligne n'ont souvent pas de localisation.
+
+    Args:
+        ppn: Un PPN ou une liste de PPN (50 au plus), ex. "070685045".
+    """
+    trace: list[dict] | None = [] if TRACE_DEFAULT else None
+    raw = ppn if isinstance(ppn, list) else re.split(r"[\s,;]+", ppn or "")
+    wanted = _dedupe([p.strip().upper() for p in raw if p and p.strip()])
+    bad = [p for p in wanted if not _PPN.match(p)]
+    if not wanted or bad:
+        return _envelope("get_holdings", error=(
+            f"PPN invalide(s) : {', '.join(bad) or '(aucun)'}. Un PPN fait 9 caractères : "
+            "8 chiffres puis un chiffre ou X."))
+    if len(wanted) > MAX_PPN_BATCH:
+        return _envelope("get_holdings", error=f"{len(wanted)} PPN : {MAX_PPN_BATCH} au plus par appel.")
+    url = MULTIWHERE_URL + ",".join(wanted) + "&format=text/json"
+    try:
+        data = json.loads(_fetch(url, trace, service="Service multiwhere"))
+    except SruError as e:
+        return _envelope("get_holdings", error=str(e), trace=trace)
+    except ValueError as e:
+        return _envelope("get_holdings", error=f"Réponse multiwhere illisible : {e}", trace=trace)
+    sudoc = (data.get("sudoc") or {}) if isinstance(data, dict) else {}
+    by_ppn: dict[str, dict] = {}
+    for q in _as_list(sudoc.get("query")):
+        if not isinstance(q, dict):
+            continue
+        libs = _as_list((q.get("result") or {}).get("library"))
+        libraries = [_compact({"rcr": lib.get("rcr"), "name": lib.get("shortname")})
+                     for lib in libs if isinstance(lib, dict)]
+        key = str(q.get("ppn") or "").upper()
+        by_ppn[key] = _compact({
+            "ppn": key, "libraries_count": len(libraries),
+            "libraries": libraries[:HOLDINGS_CAP],
+            "truncated": len(libraries) > HOLDINGS_CAP or None,
+        })
+    results = [by_ppn.get(p) or {"ppn": p, "libraries_count": 0} for p in wanted]
+    found = [r for r in results if r["libraries_count"]]
+    return _envelope(
+        "get_holdings", results, total_found=len(found),
+        error=None if found else "Aucune localisation pour ce(s) PPN (PPN inconnu, ou ressource "
+                                 "sans exemplaire signalé, fréquent pour les ressources en ligne).",
+        trace=trace,
+    )
+
+
+# ── Tool 6 : scan_index ───────────────────────────────────────────────────────
 
 @mcp.tool
 def scan_index(
@@ -1094,112 +1179,51 @@ def scan_index(
     response_position: int = 1,
 ) -> dict:
     """
-    Explore un index Sudoc par ordre alphabétique à partir d'un terme donné
-    (opération SRU `scan`).
+    Parcourt un index du Sudoc dans l'ordre alphabétique à partir d'un terme
+    (opération SRU `scan`) et donne, pour chaque forme indexée, son nombre de
+    notices.
 
-    Utilisations typiques
-    - Découvrir les formes normalisées d'un terme dans un index phrase
-      (per, org, vma, tco) avant d'écrire une requête exacte.
-    - Vérifier qu'un terme existe dans un index et voir ses variantes.
-    - Comprendre pourquoi une requête renvoie zéro résultat (le terme
-      est peut-être orthographié différemment dans le catalogue).
-    - Obtenir les effectifs (nombre de notices) pour chaque terme.
-
-    Exemples d'utilisation
-      index_key="mti", term="paralogue"    → termes titre autour de "paralogue"
-      index_key="aut", term="lagerlof"     → variantes du nom "lagerlof"
-      index_key="vma", term="abricot"      → vedettes RAMEAU débutant par "abricot"
-      index_key="per", term="eco,u"        → noms de personne "Eco, U..."
-      index_key="org", term="insee"        → formes normalisées des collectivités "INSEE"
-      index_key="edi", term="gallimard"    → éditeurs "gallimard..."
-
-    ─── Index disponibles ─────────────────────────────────────────────────────
-
-    Numéros    ppn (notice Sudoc) · isb (ISBN) · isn (ISSN) · num (tous
-               identifiants) · nnt (n° national de thèse) · ocn (WorldCat)
-               · sou (n° de corpus source) · bqt (bouquet électronique)
-    Titre      mti (mots du titre) · tco (titre complet, phrase) · tab (titre
-               abrégé de périodique, phrase) · col (collection)
-    Auteur     aut (mots auteur) · per (personne, phrase : "nom,prénom")
-               · org (collectivité, phrase)
-    Sujet      msu (sujets français) · vma (point d'accès RAMEAU, phrase)
-               · fgr (forme / genre) · msa (sujets anglais) · mee (MeSH anglais)
-    Notes      nth (note de thèse) · res (résumé) · lva (livre ancien)
-               · fir (financement) · rec (récompense)
-    Exemplaire rbc (RCR de bibliothèque) · pcp (plan de conservation partagée)
-               · rpc (reliure / provenance) · cot (cote, phrase)
-    Général    tou (tous les mots) · edi (éditeur)
-
-    `scan` n'accepte qu'un seul index à la fois : ni opérateur booléen, ni
-    limitation (tdo, lan, apu…) — pour cela, voir search_sudoc ou
-    count_records. Sur un index de type phrase (tco, tab, per, org, vma, cot),
-    c'est précisément l'outil qui donne la forme normalisée exigée par une
-    requête exacte : passer le début du terme suffit.
+    Sert surtout aux index phrase (per, org, vma, tco, tab, cot), qui n'acceptent
+    que la forme exacte du catalogue : scanner `per` avec "bourdieu" montre les
+    formes "bourdieu, pierre…" à réutiliser telles quelles (`per="bourdieu, pierre"`)
+    ou tronquées. Sert aussi à comprendre un zéro résultat (orthographe, variantes).
+    Un seul index par appel, sans opérateur ni limitation.
 
     Args:
-        index_key: Clé d'index Sudoc (ex. "mti", "aut", "vma", "per").
-
-        term: Terme de départ pour le balayage alphabétique.
-              Pour les index phrase (per, org, vma), passer la forme partielle :
-              ex. "eco,u" pour explorer les auteurs "Eco, U...".
-
-        maximum_terms: Nombre de termes à retourner (défaut 25, minimum 1).
-                       Le serveur utilise 10 par défaut si ce paramètre est omis.
-
-        response_position: Position du terme `term` dans la liste retournée
-                           (défaut 1 = premier élément). Utiliser 5 pour avoir
-                           deux termes avant et plusieurs après.
-
-    Returns:
-        {
-          "source": "sudoc-sru", "command": "scan_index",
-          "total_found": int,         # nombre de termes retournés
-          "returned":    int,
-          "error":       str | null,
-          "index":       str,         # clé d'index interrogée
-          "start_term":  str,         # terme de départ
-          "results": [                # un élément par terme de l'index
-            {
-              "term":  str | null,    # forme normalisée dans le catalogue
-              "count": int | null     # nombre de notices pour ce terme
-            },
-            ...
-          ]
-        }
+        index_key: Clé d'index, ex. "per", "org", "vma", "mti", "aut", "edi".
+        term: Début du terme, sans accents, ex. "bourdieu", "eco,u", "bibliotheques numeriques".
+        maximum_terms: Nombre de termes renvoyés, 1 à 100 (défaut 25).
+        response_position: Rang de `term` dans la liste renvoyée (1 = en tête ;
+            5 = quatre termes avant lui).
     """
-    trace = TRACE_DEFAULT
-    scan_clause = f"{index_key}%3D{term}"
-    url = (
-        f"{SRU_BASE_URL}?operation=scan&version=1.1"
-        f"&scanClause={scan_clause}"
-        f"&responsePosition={response_position}"
-        f"&maximumTerms={maximum_terms}"
-    )
+    trace: list[dict] | None = [] if TRACE_DEFAULT else None
+    key = (index_key or "").strip().lower()
+    if key not in INDEXES:
+        return _envelope("scan_index", index=index_key, start_term=term,
+                         error=f"Index inconnu : '{index_key}'. Index valides : {', '.join(INDEXES)}.")
+    if not (term or "").strip():
+        return _envelope("scan_index", index=key, error="Terme de départ vide.")
+    n = max(1, min(int(maximum_terms), MAX_SCAN))
+    pos = max(1, min(int(response_position), n))
+    url = (f"{SRU_BASE_URL}?operation=scan&version=1.1"
+           f"&scanClause={_encode(f'{key}={term.strip()}')}"
+           f"&responsePosition={pos}&maximumTerms={n}")
     try:
-        root, tevents = _get_xml(url, trace=trace)
-    except (RuntimeError, httpx.HTTPError, ET.ParseError) as e:
-        return _envelope("scan_index", error=str(e),
-                         index=index_key, start_term=term)
+        root = _get_xml(url, trace)
+    except SruError as e:
+        return _envelope("scan_index", error=str(e), index=key, start_term=term, trace=trace)
 
     terms: list[dict] = []
-    for term_el in root.findall(".//{http://www.loc.gov/zing/srw/}term"):
-        value_el = term_el.find("{http://www.loc.gov/zing/srw/}value")
-        display_el = term_el.find("{http://www.loc.gov/zing/srw/}displayTerm")
-        count_el = term_el.find("{http://www.loc.gov/zing/srw/}numberOfRecords")
+    for term_el in root.iter(f"{SRW}term"):
         # L'Abes laisse <srw:value> vide et place la forme indexée dans
-        # <srw:displayTerm> : lire les deux, sinon `term` est toujours null.
-        value = (value_el.text or "").strip() if value_el is not None else ""
-        display = (display_el.text or "").strip() if display_el is not None else ""
-        terms.append({
-            "term":  value or display or None,
-            "count": int(count_el.text) if count_el is not None and count_el.text else None,
-        })
-
-    out = _envelope("scan_index", terms, total_found=len(terms),
-                    index=index_key, start_term=term)
-    if trace:
-        out["trace"] = tevents
-    return out
+        # <srw:displayTerm> : lire les deux.
+        value = (term_el.findtext(f"{SRW}value") or "").strip()
+        display = (term_el.findtext(f"{SRW}displayTerm") or "").strip()
+        count = (term_el.findtext(f"{SRW}numberOfRecords") or "").strip()
+        terms.append(_compact({"term": value or display or None,
+                               "count": int(count) if count.isdigit() else None}))
+    return _envelope("scan_index", terms, total_found=len(terms),
+                     index=key, start_term=term, trace=trace)
 
 
 # ══════════════════════════════════════════════════════════════════════════════

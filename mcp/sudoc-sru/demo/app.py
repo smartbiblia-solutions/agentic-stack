@@ -2,9 +2,13 @@
 """
 Standalone Gradio demo of the sudoc-sru MCP server, deployable as a Hugging Face Space.
 
-The five tools mirror the canonical `mcp_server.py` — same names, same
-arguments, same envelope. The only deliberate narrowing is `max_results`,
-clamped to 10 instead of 100.
+The six tools are the canonical `mcp_server.py` ones — same names, same
+arguments, same envelope — through `sudoc_core.py`, which is generated from the
+server by `../scripts/sync_copies.py` (the Space is pushed from this folder
+alone, so it cannot import the server). This file only adds the Gradio layer.
+Two deliberate narrowings: `max_results` is clamped to 10, and PPN lists are a
+plain `str` (comma-separated) rather than `str | list[str]`, which Gradio's MCP
+schema renders poorly.
 
 Local run:
     uv run --with 'gradio[mcp]>=6,<7' --with httpx app.py
@@ -19,743 +23,422 @@ from __future__ import annotations
 
 import os
 import re
-import xml.etree.ElementTree as ET
+from typing import Any
 
 import gradio as gr
-import httpx
 
-# ── Configuration ─────────────────────────────────────────────────────────────
-
-SRU_BASE_URL = "https://www.sudoc.abes.fr/cbs/sru/"
-SRU_NS = {"srw": "http://www.loc.gov/zing/srw/"}
-
-# A Space has no command line: connector policy is constant here.
-REQUEST_TIMEOUT = 30.0
+import sudoc_core as core
 
 # Clamped harder than the canonical server: the Abes SRU service is a shared
 # public endpoint and every visitor's click is attributed to this Space's host.
 MAX_RESULTS = 10
-
-# One module-level pooled client for the process.
-HTTP = httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True)
+MAX_PPNS = 10
 
 
-# ── SRU query encoding ────────────────────────────────────────────────────────
-#
-# Absolute rule of the Abes SRU protocol: `=` inside a search clause must always
-# be encoded as %3D, or the server mistakes the search operator for the URL
-# parameter separator and answers with an error or zero results.
-
-def _encode_query(raw: str) -> str:
-    """Encode a natural SRU string (`mti=jardins and japonais`) for `&query=`."""
-    if "%3D" in raw or "%3d" in raw:  # idempotent: caller already encoded
-        return raw
-    encoded = raw.replace("=", "%3D")
-    encoded = encoded.replace('"', "%22")
-    encoded = encoded.replace(",", "%2C")
-    encoded = encoded.replace("/", "%2F")
-    encoded = encoded.replace("|", "%7C")
-    return re.sub(r" +", "+", encoded.strip())
+def _doc(fn: Any, note: str | None = None) -> str:
+    """The canonical tool's docstring, with the demo's narrowing before Args."""
+    doc = fn.__doc__ or ""
+    if note:
+        # Indented or not: Python 3.13 strips docstring indentation at compile time.
+        doc = re.sub(r"\n([ \t]*)Args:", lambda m: f"\n{m[1]}{note}\n\n{m[1]}Args:", doc, count=1)
+    return doc
 
 
-def _build_url(query_encoded: str, *, start_record: int = 1, maximum_records: int = 10) -> str:
-    params = (
-        "operation=searchRetrieve"
-        "&version=1.1"
-        "&recordSchema=unimarc"
-        f"&maximumRecords={maximum_records}"
-        f"&startRecord={start_record}"
-    )
-    return f"{SRU_BASE_URL}?{params}&query={query_encoded}"
+def _opt(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.strip() or None
+    return value
 
 
-def _get_xml(url: str) -> tuple[ET.Element | None, str | None]:
-    """GET returning (xml_root, error). Never raises — the demo answers with data."""
+def _year(value: Any) -> int | None:
+    if value in (None, ""):
+        return None
     try:
-        resp = HTTP.get(url)
-        resp.raise_for_status()
-        return ET.fromstring(resp.content.decode("utf-8")), None
-    except httpx.HTTPStatusError as exc:
-        return None, f"Abes SRU returned HTTP {exc.response.status_code}"
-    except httpx.TimeoutException:
-        return None, f"Abes SRU timed out after {REQUEST_TIMEOUT:g}s"
-    except ET.ParseError as exc:
-        return None, f"malformed SRU response: {exc}"
-    except Exception as exc:  # noqa: BLE001 - never crash the Space
-        return None, f"cannot reach the Abes SRU service: {exc}"
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
 
 
-# ── UNIMARC parsing ───────────────────────────────────────────────────────────
+def _too_many(command: str, n: int) -> dict:
+    return {"source": "sudoc-sru", "command": command, "total_found": None, "returned": 0,
+            "results": [], "error": f"{n} PPN : {MAX_PPNS} au plus par appel sur cette démo."}
 
 
-def _unimarc_root(record_data_el: ET.Element) -> ET.Element | None:
-    for elem in record_data_el.iter():
-        if elem.tag.split("}", 1)[-1] == "record":
-            if any(child.tag.split("}", 1)[-1] in {"datafield", "controlfield"}
-                   for child in elem.iter()):
-                return elem
-    return None
-
-
-def _ctrl(record: ET.Element, tag: str) -> str | None:
-    for el in record.iter():
-        if el.tag.split("}", 1)[-1] == "controlfield" and el.get("tag") == tag:
-            return (el.text or "").strip() or None
-    return None
-
-
-def _subfields(record: ET.Element, tag: str, *codes: str) -> list[str]:
-    results: list[str] = []
-    for df in record.iter():
-        if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == tag:
-            for sf in df:
-                if sf.tag.split("}", 1)[-1] == "subfield":
-                    if not codes or sf.get("code", "") in codes:
-                        v = (sf.text or "").strip()
-                        if v:
-                            results.append(v)
-    return results
-
-
-def _first(record: ET.Element, tag: str, *codes: str) -> str | None:
-    vals = _subfields(record, tag, *codes)
-    return vals[0] if vals else None
-
-
-def _first_in_df(df: ET.Element, code: str) -> str | None:
-    for sf in df:
-        if sf.tag.split("}", 1)[-1] == "subfield" and sf.get("code") == code:
-            return (sf.text or "").strip() or None
-    return None
-
-
-def _format_record(record: ET.Element) -> dict:
-    """Convert one UNIMARC record into the normalized dict the server returns."""
-    ppn = _ctrl(record, "001")
-
-    title_parts = _subfields(record, "200", "a", "e")
-    title = " : ".join(title_parts) if title_parts else None
-
-    authors: list[str] = []
-    for tag in ("700", "701"):
-        for df in record.iter():
-            if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == tag:
-                lastname = _first_in_df(df, "a")
-                firstname = _first_in_df(df, "b")
-                if lastname:
-                    name = f"{lastname}, {firstname}" if firstname else lastname
-                    if name not in authors:
-                        authors.append(name)
-
-    corp_authors: list[str] = []
-    for tag in ("710", "711"):
-        for df in record.iter():
-            if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == tag:
-                name = _first_in_df(df, "a")
-                if name and name not in corp_authors:
-                    corp_authors.append(name)
-
-    # Year: zone 100 $a positions 9-12, falling back to a year found in 210 $d.
-    year: int | None = None
-    raw_100a = _first(record, "100", "a")
-    if raw_100a and len(raw_100a) >= 13:
-        try:
-            year = int(raw_100a[9:13])
-        except ValueError:
-            pass
-    if year is None:
-        raw_210d = _first(record, "210", "d")
-        if raw_210d:
-            m = re.search(r"\b(1[0-9]{3}|20[0-9]{2})\b", raw_210d)
-            if m:
-                year = int(m.group(1))
-
-    thesis: dict | None = None
-    for df in record.iter():
-        if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == "328":
-            thesis = {
-                "type": _first_in_df(df, "b"),
-                "discipline": _first_in_df(df, "d"),
-                "institution": _first_in_df(df, "e"),
-                "year": _first_in_df(df, "f"),
-            }
-            break
-
-    subjects: list[str] = []
-    subject_tags = {str(t) for t in range(600, 687)}
-    for df in record.iter():
-        if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") in subject_tags:
-            parts = [
-                (sf.text or "").strip() for sf in df
-                if sf.tag.split("}", 1)[-1] == "subfield" and (sf.text or "").strip()
-            ]
-            if parts:
-                subjects.append(" -- ".join(parts))
-
-    sudoc_url = f"https://www.sudoc.fr/{ppn}" if ppn else None
-
-    return {
-        # Identity anchors, shared by every connector in the repo.
-        "source": "sudoc",
-        "id": ppn,
-        "url": sudoc_url,
-        "ppn": ppn,
-        "title": title,
-        "authors": authors if authors else corp_authors,
-        "personal_authors": authors,
-        "corporate_authors": corp_authors,
-        "year": year,
-        "publisher": _first(record, "210", "c"),
-        "pub_place": _first(record, "210", "a"),
-        "language": _first(record, "101", "a"),
-        "isbn": _first(record, "010", "a"),
-        "issn": _first(record, "011", "a"),
-        "thesis": thesis,
-        "subjects": subjects,
-        "series": _first(record, "410", "t"),
-        "physical_desc": _first(record, "215", "a"),
-        "notes": (_subfields(record, "300", "a") + _subfields(record, "320", "a")) or None,
-        "urls": _subfields(record, "856", "u") or None,
-        "sudoc_url": sudoc_url,
-    }
-
-
-def _records_from(root: ET.Element) -> list[dict]:
-    out: list[dict] = []
-    for srw_rec in root.findall(".//srw:record", namespaces=SRU_NS):
-        rd = srw_rec.find("./srw:recordData", namespaces=SRU_NS)
-        if rd is None:
-            continue
-        unimarc = _unimarc_root(rd)
-        if unimarc is not None:
-            out.append(_format_record(unimarc))
-    return out
+def _ppn_list(value: str) -> list[str]:
+    return [p for p in re.split(r"[\s,;]+", value or "") if p]
 
 
 # ── MCP tools (the only functions exposed with gr.api) ────────────────────────
 
-
 def search_sudoc(
     query: str,
-    max_results: int = 5,
+    max_results: int = 10,
+    start: int = 1,
     doc_type: str | None = None,
+    language: str | None = None,
+    country: str | None = None,
     year_from: int | None = None,
     year_to: int | None = None,
+    sort: str | None = None,
+    group_editions: bool = False,
 ) -> dict:
-    """
-    Search the French union catalogue Sudoc over the Abes SRU service.
-
-    Query syntax. Natural `index=term` pairs; the SRU encoding (%3D and friends)
-    is applied for you. Operators, all of equal priority and applied left to
-    right: AND — `and`, `+` or a space (the default); OR — `or` or `|`; NOT —
-    `not`. Parentheses override priority. Truncation is a trailing `*`
-    (`mti=orthod*`); an exact phrase goes in quotes (`tou="ocre jaune"`).
-
-    Indexes. Numbers: ppn (Sudoc record number), isb (ISBN), isn (ISSN), num
-    (any identifier), nnt (national thesis number), ocn (WorldCat), sou (source
-    corpus number, e.g. sou=star*), bqt (e-resource bundle). Title: mti (title
-    words), tco (full title, phrase), tab (abbreviated serial title, phrase),
-    col (series). Author: aut (author words), per (person, phrase,
-    "lastname,firstname"), org (corporate author, phrase). Subject: msu (French
-    subject words), vma (RAMEAU access point, phrase), fgr (form/genre), msa
-    (English subject words), mee (MeSH). Notes: nth (thesis note — institution
-    and discipline), res (abstract), lva (rare books), fir (funding), rec
-    (award). Holdings: rbc (library RCR number), pcp (shared conservation plan),
-    rpc (binding/provenance), cot (shelf mark, phrase). General: tou (all
-    words), edi (publisher). Phrase indexes need the full normalized form or a
-    truncation; searching without accents matches both accented and unaccented
-    forms.
-
-    Args:
-        query: Sudoc SRU query, e.g. 'mti=jardins and japonais', 'aut=lagerlof', 'tou="ocre jaune"'. Indexes and operators are listed above.
-        max_results: Number of records to return, 1-10 on this demo endpoint.
-        doc_type: One TDO letter code restricting the document type: b=printed monograph, y=thesis, t=periodical, a=article, o=e-monograph, k=map, m=score, f=manuscript. Leave empty for all.
-        year_from: Earliest publication year, e.g. 2010. Leave empty for no lower bound.
-        year_to: Latest publication year, e.g. 2024. Leave empty for no upper bound.
-
-    Returns:
-        {"source": "sudoc-sru", "command": "search_sudoc", "total_found": int, "returned": int, "query_used": str, "results": [{"source": "sudoc", "id": str, "url": str, "ppn": str, "title": str, "authors": [str], "year": int | null, "publisher": str | null, "sudoc_url": str}], "error": str | null}
-    """
-    out: dict = {"source": "sudoc-sru", "command": "search_sudoc",
-                 "total_found": 0, "returned": 0, "query_used": query,
-                 "results": [], "error": None}
-
-    if not (query or "").strip():
-        out["error"] = "query is required"
-        return out
-
-    # Limitations are natural SRU clauses; encoding happens once, below.
-    limitations: list[str] = []
-    if doc_type:
-        limitations.append(f"tdo={doc_type}")
-    if year_from is not None and year_to is not None:
-        limitations.append(f"apu={int(year_from)}-{int(year_to)}")
-    elif year_from is not None:
-        limitations.append(f"apu=>={int(year_from)}")
-    elif year_to is not None:
-        limitations.append(f"apu=<={int(year_to)}")
-
-    # A limitation can never stand alone in a Sudoc SRU query: it must always
-    # accompany at least one search index.
-    full_query = query + (" and " + " and ".join(limitations) if limitations else "")
-    out["query_used"] = full_query
-    encoded = _encode_query(full_query)
-
-    wanted = max(1, min(int(max_results or 5), MAX_RESULTS))
-    root, error = _get_xml(_build_url(encoded, start_record=1, maximum_records=wanted))
-    if error:
-        out["error"] = error
-        return out
-
-    el = root.find(".//srw:numberOfRecords", namespaces=SRU_NS)
-    out["total_found"] = int(el.text) if el is not None and el.text else 0
-    out["results"] = _records_from(root)
-    out["returned"] = len(out["results"])
-    return out
+    return core.search_sudoc(
+        query=query or "", max_results=max(1, min(int(max_results or 10), MAX_RESULTS)),
+        start=max(1, int(start or 1)), doc_type=_opt(doc_type), language=_opt(language),
+        country=_opt(country), year_from=_year(year_from), year_to=_year(year_to),
+        sort=_opt(sort), group_editions=bool(group_editions),
+    )
 
 
 def lookup_by_ppn(ppn: str) -> dict:
-    """
-    Fetch one Sudoc record by its PPN, the catalogue's unique record identifier.
-
-    Args:
-        ppn: Sudoc PPN, digits only, e.g. "070685045". It is the last segment of a https://www.sudoc.fr/<PPN> URL.
-
-    Returns:
-        {"source": "sudoc-sru", "command": "lookup_by_ppn", "total_found": int, "returned": int, "results": [<same record shape as search_sudoc>], "error": str | null}
-    """
-    out: dict = {"source": "sudoc-sru", "command": "lookup_by_ppn",
-                 "total_found": 0, "returned": 0, "results": [], "error": None}
-
-    ppn = (ppn or "").strip()
-    if not ppn:
-        out["error"] = "ppn is required"
-        return out
-
-    encoded = _encode_query(f"ppn={ppn}")
-    root, error = _get_xml(_build_url(encoded, start_record=1, maximum_records=1))
-    if error:
-        out["error"] = error
-        return out
-
-    records = _records_from(root)
-    if not records:
-        out["error"] = f"PPN not found in Sudoc: '{ppn}'"
-        return out
-
-    out["total_found"] = 1
-    out["returned"] = 1
-    out["results"] = records[:1]
-    return out
+    ppns = _ppn_list(ppn)
+    if len(ppns) > MAX_PPNS:
+        return _too_many("lookup_by_ppn", len(ppns))
+    return core.lookup_by_ppn(ppns or "")
 
 
 def lookup_by_isbn(isbn: str) -> dict:
-    """
-    Fetch the Sudoc records carrying a given ISBN. One ISBN can match several records.
-
-    Hyphens are optional: "978-2-07-041311-9" and "9782070413119" behave the same. The Sudoc `isb` index covers monographs only; for serials, query the `isn` index through search_sudoc.
-
-    Args:
-        isbn: ISBN-10 or ISBN-13, with or without hyphens, e.g. "978-2-02-023812-0", "2707329673".
-
-    Returns:
-        {"source": "sudoc-sru", "command": "lookup_by_isbn", "total_found": int, "returned": int, "isbn_queried": str, "results": [<same record shape as search_sudoc>], "error": str | null}
-    """
-    out: dict = {"source": "sudoc-sru", "command": "lookup_by_isbn",
-                 "total_found": 0, "returned": 0, "isbn_queried": isbn,
-                 "results": [], "error": None}
-
-    clean = (isbn or "").replace("-", "").strip()
-    if not clean:
-        out["error"] = "isbn is required"
-        return out
-
-    encoded = _encode_query(f"isb={clean}")
-    root, error = _get_xml(_build_url(encoded, start_record=1, maximum_records=MAX_RESULTS))
-    if error:
-        out["error"] = error
-        return out
-
-    el = root.find(".//srw:numberOfRecords", namespaces=SRU_NS)
-    out["total_found"] = int(el.text) if el is not None and el.text else 0
-    out["results"] = _records_from(root)
-    out["returned"] = len(out["results"])
-    if not out["results"]:
-        out["error"] = f"Aucune notice Sudoc pour l'ISBN '{isbn}'"
-    return out
+    return core.lookup_by_isbn(isbn or "")
 
 
-def count_records(query: str) -> dict:
-    """
-    Count the Sudoc records matching an SRU query without fetching any of them.
-
-    One HTTP call with maximumRecords=1. Use it to size a corpus before a large search_sudoc, or to check that a query matches anything before refining it. Same indexes and operators as search_sudoc; unlike search_sudoc, the limitations are not arguments here and must be written into `query`, e.g. "edi=gallimard and lan=fre".
-
-    Query syntax. Natural `index=term` pairs; the SRU encoding (%3D and friends)
-    is applied for you. Operators, all of equal priority and applied left to
-    right: AND — `and`, `+` or a space (the default); OR — `or` or `|`; NOT —
-    `not`. Parentheses override priority. Truncation is a trailing `*`
-    (`mti=orthod*`); an exact phrase goes in quotes (`tou="ocre jaune"`).
-
-    Indexes. Numbers: ppn (Sudoc record number), isb (ISBN), isn (ISSN), num
-    (any identifier), nnt (national thesis number), ocn (WorldCat), sou (source
-    corpus number, e.g. sou=star*), bqt (e-resource bundle). Title: mti (title
-    words), tco (full title, phrase), tab (abbreviated serial title, phrase),
-    col (series). Author: aut (author words), per (person, phrase,
-    "lastname,firstname"), org (corporate author, phrase). Subject: msu (French
-    subject words), vma (RAMEAU access point, phrase), fgr (form/genre), msa
-    (English subject words), mee (MeSH). Notes: nth (thesis note — institution
-    and discipline), res (abstract), lva (rare books), fir (funding), rec
-    (award). Holdings: rbc (library RCR number), pcp (shared conservation plan),
-    rpc (binding/provenance), cot (shelf mark, phrase). General: tou (all
-    words), edi (publisher). Phrase indexes need the full normalized form or a
-    truncation; searching without accents matches both accented and unaccented
-    forms.
-
-    Limitations, written inside `query` here and always AND-combined (a query
-    made only of limitations is rejected): tdo (document type: a=articles
-    b=printed monographs f=manuscripts g=musical recordings i=still images
-    k=maps m=scores n=non-musical recordings o=e-monographs t=serials
-    v=audiovisual x=objects/multimedia y=theses), lan (the 10 major languages —
-    ger eng spa fre ita lat dut pol por rus), lai (any other language, ISO
-    639-2/3), pay (the 11 major countries: de be ca es us fr it nl gb ru ch),
-    pai (any other country, ISO 3166), apu (publication year: `apu=2004`,
-    `apu=1995-2000`, `apu=>=2010`, `apu=<=1999`).
-
-    Args:
-        query: SRU query, e.g. "aut=zola and tdo=b", "nth=toulouse and tdo=y".
-
-    Returns:
-        {"source": "sudoc-sru", "command": "count_records", "total_found": int, "returned": 0, "results": [], "query": str, "url_used": str, "error": str | null}
-    """
-    out: dict = {"source": "sudoc-sru", "command": "count_records",
-                 "total_found": 0, "returned": 0, "results": [],
-                 "query": query, "url_used": None, "error": None}
-
-    if not (query or "").strip():
-        out["error"] = "query is required"
-        return out
-
-    url = _build_url(_encode_query(query), start_record=1, maximum_records=1)
-    out["url_used"] = url
-    root, error = _get_xml(url)
-    if error:
-        out["error"] = error
-        return out
-
-    el = root.find(".//srw:numberOfRecords", namespaces=SRU_NS)
-    out["total_found"] = int(el.text) if el is not None and el.text else 0
-    return out
-
-
-def scan_index(
-    index_key: str,
-    term: str,
-    maximum_terms: int = 25,
-    response_position: int = 1,
+def count_records(
+    query: str,
+    doc_type: str | None = None,
+    language: str | None = None,
+    country: str | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
 ) -> dict:
-    """
-    Browse a Sudoc index alphabetically from a starting term (SRU `scan` operation).
+    return core.count_records(query or "", _opt(doc_type), _opt(language), _opt(country),
+                              _year(year_from), _year(year_to))
 
-    Use it to discover the normalized form of a term before writing an exact query, to see its variants, to understand why a query returns nothing, or to read the record count behind each term. It browses one index at a time: no boolean operator, no limitation.
 
-    Indexes. Numbers: ppn (Sudoc record number), isb (ISBN), isn (ISSN), num
-    (any identifier), nnt (national thesis number), ocn (WorldCat), sou (source
-    corpus number, e.g. sou=star*), bqt (e-resource bundle). Title: mti (title
-    words), tco (full title, phrase), tab (abbreviated serial title, phrase),
-    col (series). Author: aut (author words), per (person, phrase,
-    "lastname,firstname"), org (corporate author, phrase). Subject: msu (French
-    subject words), vma (RAMEAU access point, phrase), fgr (form/genre), msa
-    (English subject words), mee (MeSH). Notes: nth (thesis note — institution
-    and discipline), res (abstract), lva (rare books), fir (funding), rec
-    (award). Holdings: rbc (library RCR number), pcp (shared conservation plan),
-    rpc (binding/provenance), cot (shelf mark, phrase). General: tou (all
-    words), edi (publisher). Phrase indexes need the full normalized form or a
-    truncation; searching without accents matches both accented and unaccented
-    forms.
+def get_holdings(ppn: str) -> dict:
+    ppns = _ppn_list(ppn)
+    if len(ppns) > MAX_PPNS:
+        return _too_many("get_holdings", len(ppns))
+    return core.get_holdings(ppns or "")
 
-    Args:
-        index_key: Sudoc index key, e.g. "edi", "aut", "vma", "per".
-        term: Starting term. For phrase indexes (per, org, vma) pass the partial form, e.g. "eco,u" to browse authors "Eco, U...".
-        maximum_terms: Number of terms to return, 1-50 on this demo endpoint.
-        response_position: Position of `term` in the returned list, 1 = first. Use 5 to get a few terms before it.
 
-    Returns:
-        {"source": "sudoc-sru", "command": "scan_index", "total_found": int, "returned": int, "index": str, "start_term": str, "results": [{"term": str | null, "count": int | null}], "error": str | null}
-    """
-    out: dict = {"source": "sudoc-sru", "command": "scan_index",
-                 "total_found": 0, "returned": 0, "index": index_key,
-                 "start_term": term, "results": [], "error": None}
+def scan_index(index_key: str, term: str, maximum_terms: int = 25,
+               response_position: int = 1) -> dict:
+    return core.scan_index(index_key or "", term or "", int(maximum_terms or 25),
+                           int(response_position or 1))
 
-    if not (index_key or "").strip() or not (term or "").strip():
-        out["error"] = "index_key and term are both required"
-        return out
 
-    wanted = max(1, min(int(maximum_terms or 25), 50))
-    url = (
-        f"{SRU_BASE_URL}?operation=scan&version=1.1"
-        f"&scanClause={index_key.strip()}%3D{term.strip()}"
-        f"&responsePosition={max(1, int(response_position or 1))}"
-        f"&maximumTerms={wanted}"
-    )
-    root, error = _get_xml(url)
-    if error:
-        out["error"] = error
-        return out
-
-    terms: list[dict] = []
-    for term_el in root.findall(".//srw:term", namespaces=SRU_NS):
-        value_el = term_el.find("srw:value", namespaces=SRU_NS)
-        display_el = term_el.find("srw:displayTerm", namespaces=SRU_NS)
-        count_el = term_el.find("srw:numberOfRecords", namespaces=SRU_NS)
-        # Abes leaves <srw:value> empty and puts the indexed form in
-        # <srw:displayTerm>; read both so the term is never null.
-        value = (value_el.text or "").strip() if value_el is not None else ""
-        display = (display_el.text or "").strip() if display_el is not None else ""
-        terms.append({
-            "term": value or display or None,
-            "count": int(count_el.text) if count_el is not None and count_el.text else None,
-        })
-
-    out["results"] = terms
-    out["returned"] = len(terms)
-    out["total_found"] = len(terms)
-    if not terms:
-        out["error"] = f"Aucun terme dans l'index '{index_key}' à partir de '{term}'"
-    return out
+_NARROW = (f"On this demo endpoint, `max_results` is capped at {MAX_RESULTS}, "
+           "whatever the range stated below.")
+_PPNS = (f"On this demo endpoint, `ppn` is a string — one PPN or several separated by "
+         f"commas — and at most {MAX_PPNS} PPNs are accepted.")
+search_sudoc.__doc__ = _doc(core.search_sudoc, _NARROW)
+lookup_by_ppn.__doc__ = _doc(core.lookup_by_ppn, _PPNS)
+lookup_by_isbn.__doc__ = _doc(core.lookup_by_isbn)
+count_records.__doc__ = _doc(core.count_records)
+get_holdings.__doc__ = _doc(core.get_holdings, _PPNS)
+scan_index.__doc__ = _doc(core.scan_index)
 
 
 # ── Presentation ──────────────────────────────────────────────────────────────
 
+# Gradio negotiates the iframe height with the parent page and stops honouring
+# growth after a few increases, so on a Space a long Markdown block ends up
+# unreachable. Bound what the Markdown shows; the raw JSON beside it carries
+# everything the tool returned.
+MAX_ABSTRACT_CHARS = 800
+MAX_LIBRARIES = 15
+
+
+def _esc(text: Any) -> str:
+    return str(text if text not in (None, "") else "—").replace("|", "\\|").replace("\n", " ")
+
+
+def _excerpt(text: str, limit: int = MAX_ABSTRACT_CHARS) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + " […]"
+
+
+def _link(label: str, url: str | None) -> str:
+    return f"[{_esc(label)}]({url})" if url else _esc(label)
+
+
+def _names(people: list[dict] | None, with_role: bool = False) -> str:
+    out = []
+    for p in people or []:
+        name = p.get("name") or "—"
+        if with_role and p.get("role"):
+            name += f" ({p['role']})"
+        out.append(name)
+    return ", ".join(out)
+
+
+def _notes(payload: dict) -> list[str]:
+    lines = [f"_{n}_" for n in payload.get("notes") or []]
+    if payload.get("hint"):
+        lines.append(f"_{payload['hint']}_")
+    return ["", *lines] if lines else []
+
 
 def _render_records(payload: dict) -> str:
+    total = payload.get("total_found")
+    lines = [f"**{payload.get('returned', 0)} sur {total if total is not None else '?'} notices** "
+             f"— `{payload.get('query_used', '')}`"]
+    if payload.get("next_start"):
+        lines[0] += f" — page suivante : `start={payload['next_start']}`"
+    lines += _notes(payload)
     results = payload.get("results") or []
     if not results:
-        return "_Aucune notice / no record matched._"
-    lines = [
-        f"**{payload.get('returned', len(results))} / {payload.get('total_found', '?')} notices**",
-        "",
-        "| PPN | Année | Titre | Auteurs | Éditeur |",
-        "|---|---|---|---|---|",
-    ]
+        return "\n".join(lines)
+    lines += ["", "| Titre | Auteur·rice | Type | Année | Éditeur |", "|---|---|---|---|---|"]
     for r in results:
-        authors = ", ".join((r.get("authors") or [])[:3]) or "—"
-        ppn = r.get("ppn") or ""
-        lines.append(
-            "| [{ppn}](https://www.sudoc.fr/{ppn}) | {year} | {title} | {authors} | {publisher} |".format(
-                ppn=ppn,
-                year=r.get("year") or "—",
-                title=(r.get("title") or "Sans titre").replace("|", "\\|"),
-                authors=authors.replace("|", "\\|"),
-                publisher=(r.get("publisher") or "—").replace("|", "\\|"),
-            )
-        )
+        title = r.get("title") or "Sans titre"
+        if r.get("other_editions"):
+            title += f" (+{len(r['other_editions'])} éd.)"
+        lines.append(f"| {_link(title, r.get('url'))} | {_esc(_names(r.get('authors')))} "
+                     f"| {_esc(r.get('doc_type'))} | {_esc(r.get('year'))} "
+                     f"| {_esc(r.get('publisher'))} |")
+    first = next((r for r in results if r.get("abstract")), None)
+    if first:
+        lines += ["", f"**Résumé — {_esc(first.get('title'))}**", "", _excerpt(first["abstract"])]
     return "\n".join(lines)
 
 
+def _render_detail(payload: dict) -> str:
+    blocks = []
+    for r in payload.get("results") or []:
+        thesis = r.get("thesis") or {}
+        lines = [
+            f"### {_link(r.get('title') or 'Sans titre', r.get('url'))}",
+            "",
+            f"- **PPN** : `{r.get('ppn')}` — {r.get('doc_type') or '—'}",
+            f"- **Auteur·rice** : {_names(r.get('authors')) or '—'}",
+        ]
+        if r.get("contributors"):
+            lines.append(f"- **Contributions** : {_names(r['contributors'], True)}")
+        if r.get("organizations"):
+            lines.append(f"- **Collectivités** : {_names(r['organizations'], True)}")
+        lines.append(f"- **Publication** : {r.get('publisher') or '—'}, {r.get('place') or '—'}, "
+                     f"{r.get('year') or '—'}")
+        if thesis:
+            lines.append("- **Thèse** : " + " — ".join(
+                str(v) for v in (thesis.get("type"), thesis.get("discipline"),
+                                 thesis.get("institution"), thesis.get("year"),
+                                 thesis.get("note")) if v))
+        if r.get("nnt"):
+            lines.append(f"- **NNT** : [{r['nnt']}]({r.get('theses_fr_url')})")
+        for key, label in (("isbn", "ISBN"), ("doi", "DOI"), ("issn", "ISSN"),
+                           ("series", "Collection"), ("language", "Langue"),
+                           ("physical_description", "Description")):
+            if r.get(key):
+                value = r[key]
+                lines.append(f"- **{label}** : {', '.join(value) if isinstance(value, list) else value}")
+        if r.get("subjects"):
+            lines.append(f"- **Sujets** : {' ; '.join(r['subjects'])}")
+        if r.get("keywords"):
+            lines.append(f"- **Mots-clés** : {', '.join(r['keywords'])}")
+        if r.get("classification"):
+            lines.append(f"- **Classification** : {', '.join(r['classification'])}")
+        for url in r.get("urls") or []:
+            lines.append(f"- **En ligne** : {url}")
+        if r.get("abstract"):
+            lines += ["", "**Résumé**", "", _excerpt(r["abstract"])]
+        blocks.append("\n".join(lines))
+    if payload.get("not_found"):
+        blocks.append(f"_Introuvables : {', '.join(payload['not_found'])}_")
+    return "\n\n---\n\n".join(blocks) or "_Aucune notice._"
+
+
 def _render_count(payload: dict) -> str:
-    return (
-        f"**{payload.get('total_found', 0)} notices** correspondent à "
-        f"`{payload.get('query')}`.\n\n"
-        "_Aucune notice n'a été rapatriée : une seule requête HTTP, "
-        "`maximumRecords=1`._"
-    )
+    return "\n".join([f"**{payload.get('total_found', 0)} notices** — `{payload.get('query_used', '')}`",
+                      *_notes(payload)])
+
+
+def _render_holdings(payload: dict) -> str:
+    lines = []
+    for r in payload.get("results") or []:
+        lines += [f"### PPN `{r['ppn']}` — {r.get('libraries_count', 0)} bibliothèque(s)", ""]
+        libs = r.get("libraries") or []
+        if libs:
+            lines += ["| Bibliothèque | RCR |", "|---|---|"]
+            lines += [f"| {_esc(lib.get('name'))} | `{lib.get('rcr')}` |" for lib in libs[:MAX_LIBRARIES]]
+            if r.get("libraries_count", 0) > MAX_LIBRARIES:
+                lines.append(f"| … | +{r['libraries_count'] - MAX_LIBRARIES} |")
+        lines.append("")
+    lines.append("_Un RCR se réutilise dans la recherche avec l'index `rbc` "
+                 "(ex. `rbc=751052105 and msu=...`)._")
+    return "\n".join(lines)
 
 
 def _render_terms(payload: dict) -> str:
     results = payload.get("results") or []
     if not results:
-        return "_Aucun terme dans cet index._"
-    lines = [
-        f"**{payload.get('returned', len(results))} termes de l'index "
-        f"`{payload.get('index')}` à partir de « {payload.get('start_term')} »**",
-        "",
-        "| Terme normalisé | Notices |",
-        "|---|---|",
-    ]
-    for t in results:
-        lines.append(
-            "| {term} | {count} |".format(
-                term=(t.get("term") or "—").replace("|", "\\|"),
-                count=t.get("count") if t.get("count") is not None else "—",
-            )
-        )
-    lines += ["", "_Reprenez un terme tel quel dans une requête `index=terme`._"]
+        return "_Aucun terme._"
+    lines = [f"Index `{payload.get('index')}` à partir de « {payload.get('start_term')} »", "",
+             "| Terme | Notices |", "|---|---|"]
+    lines += [f"| {_esc(t.get('term'))} | {t.get('count', '—')} |" for t in results]
     return "\n".join(lines)
 
 
-def _run_search(query, max_results, doc_type, year_from, year_to):
-    payload = search_sudoc(query, max_results, doc_type or None,
-                           int(year_from) if year_from else None,
-                           int(year_to) if year_to else None)
+def _show(payload: dict, render) -> tuple[str, dict]:
     if payload.get("error"):
         raise gr.Error(payload["error"])
-    return _render_records(payload), payload
+    return render(payload), payload
+
+
+def _run_search(query, doc_type, language, year_from, year_to, sort, group, max_results, start):
+    return _show(search_sudoc(query, int(max_results), int(start or 1), doc_type, language, None,
+                              year_from, year_to, sort, group), _render_records)
 
 
 def _run_lookup(ppn):
-    payload = lookup_by_ppn(ppn)
-    if payload.get("error"):
-        raise gr.Error(payload["error"])
-    return _render_records(payload), payload
+    return _show(lookup_by_ppn(ppn), _render_detail)
 
 
 def _run_isbn(isbn):
-    payload = lookup_by_isbn(isbn)
-    if payload.get("error"):
-        raise gr.Error(payload["error"])
-    return _render_records(payload), payload
+    return _show(lookup_by_isbn(isbn), _render_records)
 
 
-def _run_count(query):
-    payload = count_records(query)
-    if payload.get("error"):
-        raise gr.Error(payload["error"])
-    return _render_count(payload), payload
+def _run_count(query, doc_type, year_from, year_to):
+    return _show(count_records(query, doc_type, None, None, year_from, year_to), _render_count)
+
+
+def _run_holdings(ppn):
+    return _show(get_holdings(ppn), _render_holdings)
 
 
 def _run_scan(index_key, term, maximum_terms, response_position):
-    payload = scan_index(index_key, term, int(maximum_terms), int(response_position))
-    if payload.get("error"):
-        raise gr.Error(payload["error"])
-    return _render_terms(payload), payload
+    return _show(scan_index(index_key, term, int(maximum_terms), int(response_position)),
+                 _render_terms)
 
 
 # ── UI ────────────────────────────────────────────────────────────────────────
 
+DOC_TYPES = [("Tous", ""), ("Thèse", "these"), ("Livre imprimé", "livre"),
+             ("Livre électronique", "ebook"), ("Périodique", "periodique"),
+             ("Article", "article"), ("Manuscrit", "f"), ("Carte", "k"), ("Partition", "m")]
+SORTS = [("Ordre du catalogue", ""), ("Pertinence", "relevance"),
+         ("Plus récents d'abord", "date_desc"), ("Plus anciens d'abord", "date_asc"),
+         ("Titre", "title"), ("Auteur", "author")]
+
 with gr.Blocks(title="Sudoc MCP demo") as demo:
     gr.Markdown(
         "# Sudoc MCP demo\n"
-        "Standalone demo of the [`sudoc-sru`](https://github.com/smartbiblia-solutions/agentic-stack/tree/main/mcp/sudoc-sru) "
-        "MCP server, the French union catalogue over SRU/UNIMARC."
+        "Démo autonome du serveur MCP "
+        "[`sudoc-sru`](https://github.com/smartbiblia-solutions/agentic-stack/tree/main/mcp/sudoc-sru)"
+        " : le catalogue collectif des bibliothèques de l'enseignement supérieur (Abes), "
+        "par son service SRU.\n\n"
+        "Requêtes en `index=terme`, sans accents de préférence : `mti` (titre), `res` (résumé), "
+        "`msu` (sujets), `aut` (auteur), `nth` (note de thèse), `tou` (tous les mots)…"
     )
 
     with gr.Tab("Recherche"):
-        query = gr.Textbox(label="Requête SRU", placeholder="mti=jardins and japonais")
+        query = gr.Textbox(label="Requête", value="",
+                           placeholder="msu=bibliotheques numeriques and mti=usages")
         with gr.Row():
-            max_results = gr.Slider(1, MAX_RESULTS, value=5, step=1, label="Résultats")
-            doc_type = gr.Dropdown(
-                label="Type de document (code TDO)",
-                choices=[
-                    ("Tous", ""),
-                    ("b — monographie imprimée", "b"),
-                    ("y — thèse", "y"),
-                    ("t — périodique", "t"),
-                    ("a — article", "a"),
-                    ("o — monographie électronique", "o"),
-                    ("k — carte", "k"),
-                    ("m — partition", "m"),
-                    ("f — manuscrit", "f"),
-                ],
-                value="",
-            )
-        with gr.Row():
+            doc_type = gr.Dropdown(DOC_TYPES, value="", label="Type de document")
+            language = gr.Textbox(label="Langue (ISO 639-2)", value="", placeholder="fre")
             year_from = gr.Number(label="Année min.", value=None, precision=0)
             year_to = gr.Number(label="Année max.", value=None, precision=0)
+        with gr.Row():
+            sort = gr.Dropdown(SORTS, value="", label="Tri")
+            group = gr.Checkbox(label="Regrouper les éditions", value=False)
+            max_results = gr.Slider(1, MAX_RESULTS, value=5, step=1, label="Résultats")
+            start = gr.Number(label="À partir du rang", value=1, precision=0)
         search_btn = gr.Button("Rechercher", variant="primary")
         search_out = gr.Markdown()
-        search_raw = gr.JSON(label="Raw tool output")
-
+        search_raw = gr.JSON(label="Sortie brute de l'outil")
+        search_inputs = [query, doc_type, language, year_from, year_to, sort, group,
+                         max_results, start]
         gr.Examples(
             examples=[
-                ["mti=jardins and japonais", 5, "", None, None],
-                ["mti=intelligence artificielle", 5, "", 2020, 2024],
-                ["aut=lagerlof", 5, "b", None, None],
-                ["nth=toulouse", 5, "y", None, None],
-                ['tou="ocre jaune"', 5, "", None, None],
+                ["msu=bibliotheques numeriques", "these", "", 2015, None, "date_desc", False, 5, 1],
+                ['res="science ouverte"', "", "fre", None, None, "", False, 5, 1],
+                ["mti=gargantua and aut=rabelais", "", "", None, None, "date_asc", True, 10, 1],
+                ["nth=sociologie and lyon", "these", "", 2020, 2024, "", False, 5, 1],
+                ["intelligence artificielle bibliotheques", "", "", None, None, "relevance", False, 5, 1],
+                ['vma="Bibliothèques numériques"', "", "", None, None, "", False, 5, 1],
             ],
-            inputs=[query, max_results, doc_type, year_from, year_to],
-            label="Titre, titre borné dans le temps, auteur limité aux imprimés, thèses, expression exacte",
+            inputs=search_inputs,
+            label="Thèses récentes sur un sujet, expression dans les résumés, éditions regroupées, "
+                  "note de thèse, requête sans index, index phrase avec accents (zéro résultat et pistes)",
         )
-        search_btn.click(
-            _run_search,
-            inputs=[query, max_results, doc_type, year_from, year_to],
-            outputs=[search_out, search_raw],
-            api_name=False,
-        )
+        search_btn.click(_run_search, inputs=search_inputs, outputs=[search_out, search_raw],
+                         api_name=False)
 
-    with gr.Tab("Notice par PPN"):
-        ppn = gr.Textbox(label="PPN", placeholder="070685045")
+    with gr.Tab("Notices par PPN"):
+        ppn = gr.Textbox(label="PPN (un ou plusieurs, séparés par des virgules)", value="",
+                         placeholder="070685045")
         lookup_btn = gr.Button("Récupérer", variant="primary")
         lookup_out = gr.Markdown()
-        lookup_raw = gr.JSON(label="Raw tool output")
+        lookup_raw = gr.JSON(label="Sortie brute de l'outil")
+        gr.Examples(examples=[["070685045"], ["070685045, 190477008"], ["000000000"]],
+                    inputs=[ppn], label="Une notice, deux notices, un PPN inconnu")
+        lookup_btn.click(_run_lookup, inputs=[ppn], outputs=[lookup_out, lookup_raw], api_name=False)
 
-        gr.Examples(
-            examples=[["070685045"], ["190477008"], ["077317688"]],
-            inputs=[ppn],
-            label="Une monographie, un autre imprimé, une thèse",
-        )
-        lookup_btn.click(
-            _run_lookup, inputs=[ppn], outputs=[lookup_out, lookup_raw], api_name=False
-        )
-
-    with gr.Tab("Notice par ISBN"):
-        isbn = gr.Textbox(label="ISBN (tirets facultatifs)", placeholder="978-2-02-023812-0")
+    with gr.Tab("Notices par ISBN"):
+        isbn = gr.Textbox(label="ISBN-10 ou ISBN-13 (tirets facultatifs)", value="",
+                          placeholder="2-08-160375-6")
         isbn_btn = gr.Button("Récupérer", variant="primary")
         isbn_out = gr.Markdown()
-        isbn_raw = gr.JSON(label="Raw tool output")
-
-        gr.Examples(
-            examples=[["978-2-02-023812-0"], ["9782070413119"], ["2707329673"]],
-            inputs=[isbn],
-            label="ISBN-13 avec tirets, ISBN-13 collé, ISBN-10",
-        )
-        isbn_btn.click(
-            _run_isbn, inputs=[isbn], outputs=[isbn_out, isbn_raw], api_name=False
-        )
+        isbn_raw = gr.JSON(label="Sortie brute de l'outil")
+        gr.Examples(examples=[["2-08-160375-6"], ["978-2-02-023812-0"], ["2707329673"]],
+                    inputs=[isbn], label="ISBN-10 du guide Abes, ISBN-13, ISBN-10 sans tirets")
+        isbn_btn.click(_run_isbn, inputs=[isbn], outputs=[isbn_out, isbn_raw], api_name=False)
 
     with gr.Tab("Compter"):
-        count_query = gr.Textbox(label="Requête SRU", placeholder="aut=zola and tdo=b")
+        count_query = gr.Textbox(label="Requête", value="", placeholder="msu=humanites numeriques")
+        with gr.Row():
+            count_type = gr.Dropdown(DOC_TYPES, value="", label="Type de document")
+            count_from = gr.Number(label="Année min.", value=None, precision=0)
+            count_to = gr.Number(label="Année max.", value=None, precision=0)
         count_btn = gr.Button("Compter", variant="primary")
         count_out = gr.Markdown()
-        count_raw = gr.JSON(label="Raw tool output")
-
+        count_raw = gr.JSON(label="Sortie brute de l'outil")
         gr.Examples(
-            examples=[
-                ["aut=zola and tdo=b"],
-                ["edi=gallimard and lan=fre"],
-                ["nth=toulouse and tdo=y"],
-                ["mti=intelligence artificielle and apu=2020-2024"],
-            ],
-            inputs=[count_query],
-            label="Auteur, éditeur et langue, thèses, titre borné dans le temps",
+            examples=[["msu=humanites numeriques", "", None, None],
+                      ["msu=humanites numeriques", "these", None, None],
+                      ["msu=humanites numeriques", "", 2020, 2025]],
+            inputs=[count_query, count_type, count_from, count_to],
+            label="Un corpus, ses thèses, sa période récente",
         )
-        count_btn.click(
-            _run_count, inputs=[count_query], outputs=[count_out, count_raw], api_name=False
-        )
+        count_btn.click(_run_count, inputs=[count_query, count_type, count_from, count_to],
+                        outputs=[count_out, count_raw], api_name=False)
+
+    with gr.Tab("Localisations"):
+        gr.Markdown("Bibliothèques qui possèdent un document, par PPN (service multiwhere de l'Abes).")
+        hold_ppn = gr.Textbox(label="PPN (un ou plusieurs)", value="", placeholder="070685045")
+        hold_btn = gr.Button("Localiser", variant="primary")
+        hold_out = gr.Markdown()
+        hold_raw = gr.JSON(label="Sortie brute de l'outil")
+        gr.Examples(examples=[["070685045"], ["070685045, 190477008"]], inputs=[hold_ppn],
+                    label="Un document, deux documents")
+        hold_btn.click(_run_holdings, inputs=[hold_ppn], outputs=[hold_out, hold_raw], api_name=False)
 
     with gr.Tab("Explorer un index"):
-        index_key = gr.Textbox(label="Index", value="edi", placeholder="edi")
-        scan_term = gr.Textbox(label="Terme de départ", value="gallimard")
+        gr.Markdown("Formes exactes d'un index phrase (`per`, `org`, `vma`…) et nombre de notices.")
+        with gr.Row():
+            index_key = gr.Textbox(label="Index", value="per", placeholder="per")
+            scan_term = gr.Textbox(label="Début du terme (sans accents)", value="bourdieu")
         with gr.Row():
             maximum_terms = gr.Slider(1, 50, value=15, step=1, label="Termes")
             response_position = gr.Slider(1, 10, value=1, step=1, label="Position du terme")
         scan_btn = gr.Button("Explorer", variant="primary")
         scan_out = gr.Markdown()
-        scan_raw = gr.JSON(label="Raw tool output")
-
+        scan_raw = gr.JSON(label="Sortie brute de l'outil")
         gr.Examples(
-            examples=[
-                ["edi", "gallimard", 15, 1],
-                ["aut", "lagerlof", 15, 1],
-                ["per", "eco,u", 15, 1],
-                ["vma", "abricot", 15, 5],
-            ],
+            examples=[["per", "bourdieu", 15, 1], ["vma", "bibliotheques numeriques", 15, 1],
+                      ["org", "universite cote d'azur", 15, 1], ["mti", "paralogue", 15, 5]],
             inputs=[index_key, scan_term, maximum_terms, response_position],
-            label="Éditeurs, auteurs, index phrase, et un balayage recentré sur le terme",
+            label="Personne, vedette RAMEAU, collectivité, mots du titre recentrés",
         )
-        scan_btn.click(
-            _run_scan,
-            inputs=[index_key, scan_term, maximum_terms, response_position],
-            outputs=[scan_out, scan_raw],
-            api_name=False,
-        )
+        scan_btn.click(_run_scan, inputs=[index_key, scan_term, maximum_terms, response_position],
+                       outputs=[scan_out, scan_raw], api_name=False)
 
     # The only declared MCP tools. Names match the canonical server's.
     gr.api(search_sudoc, api_name="search_sudoc")
     gr.api(lookup_by_ppn, api_name="lookup_by_ppn")
     gr.api(lookup_by_isbn, api_name="lookup_by_isbn")
     gr.api(count_records, api_name="count_records")
+    gr.api(get_holdings, api_name="get_holdings")
     gr.api(scan_index, api_name="scan_index")
 
 

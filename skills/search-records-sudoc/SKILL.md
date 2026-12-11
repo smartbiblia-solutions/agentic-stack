@@ -14,7 +14,7 @@ description: >
   Also use it when the user wants to know whether a document is held in
   French academic libraries, or needs UNIMARC metadata for a French
   publication.
-version: "0.2.0"
+version: "0.2.1"
 author: smartbiblia
 maturity: stable
 preferred_output: json
@@ -376,7 +376,9 @@ All subcommands return a JSON object. The `results` array uses this schema:
       "isbn": "2742712345",                        // null if not applicable
       "issn": null,
       "thesis": null,                              // or see thesis object below
-      "subjects": [                                // RAMEAU / subject headings
+      "nnt": null,                                 // national thesis number (029 $b), theses only
+      "abstract": null,                            // 330 $a, several abstracts joined by a blank line
+      "subjects": [                                // RAMEAU headings (600-608), no $2/$3 codes
         "Jardins japonais -- Histoire",
         "Architecture des jardins -- Japon"
       ],
