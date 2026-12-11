@@ -216,6 +216,35 @@ docker run -p 8017:8017 mcp-theses-fr
 docker compose -f mcp/compose.yml up --build
 ```
 
+#### Public deployment (VPS, reverse proxy)
+
+An HTTP endpoint published on the Internet is open to anyone unless you protect
+it. Set a key and keep the port off the public interface:
+
+```bash
+# one random key, kept in mcp/.env (MCP_API_KEY=...) and in your MCP clients
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+With Traefik, drop `ports:` (Traefik reaches the container over its Docker
+network) and add labels to the `mcp-theses-fr` service:
+
+```yaml
+    environment:
+      MCP_API_KEY: ${MCP_API_KEY}
+    networks: [traefik]            # the network your Traefik container is on
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.mcp-theses.rule=Host(`theses.example.org`)
+      - traefik.http.routers.mcp-theses.entrypoints=websecure
+      - traefik.http.routers.mcp-theses.tls.certresolver=le
+      - traefik.http.services.mcp-theses.loadbalancer.server.port=8017
+```
+
+Clients then use `https://theses.example.org/mcp` with the key as a header, e.g.
+`claude mcp add --transport http theses-fr https://theses.example.org/mcp --header "Authorization: Bearer <key>"`,
+or `"headers": {"Authorization": "Bearer <key>"}` next to `"url"` in an `mcp.json`.
+
 ---
 
 ## Option 2 — Zero-install (stdio only)
@@ -291,6 +320,7 @@ Restart Claude Desktop after saving; tools appear under the plug icon.
 | `--jitter-max` | `0.25` | Max random jitter per retry in seconds. |
 | `--etablissements` | — | Path or URL of the establishment referential. Default: `etablissements.json` next to the script, else the copy on this repository's `main` branch. Also reads `THESES_FR_ETABLISSEMENTS`. |
 | `--trace` | off | Include an HTTP trace log in every tool response. |
+| `MCP_API_KEY` (env) | — | When set, every HTTP request must carry `Authorization: Bearer <key>` (or `X-API-Key: <key>`); others get a 401. No effect on stdio. |
 
 There is no credential: theses.fr is a single public host.
 

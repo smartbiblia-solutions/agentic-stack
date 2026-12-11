@@ -205,6 +205,35 @@ cp mcp/.env.example mcp/.env
 docker compose -f mcp/compose.yml up --build
 ```
 
+#### Public deployment (VPS, reverse proxy)
+
+An HTTP endpoint published on the Internet is open to anyone unless you protect
+it. Set a key and keep the port off the public interface:
+
+```bash
+# one random key, kept in mcp/.env (MCP_API_KEY=...) and in your MCP clients
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+With Traefik, drop `ports:` (Traefik reaches the container over its Docker
+network) and add labels to the `mcp-sudoc-sru` service:
+
+```yaml
+    environment:
+      MCP_API_KEY: ${MCP_API_KEY}
+    networks: [traefik]            # the network your Traefik container is on
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.mcp-sudoc.rule=Host(`sudoc.example.org`)
+      - traefik.http.routers.mcp-sudoc.entrypoints=websecure
+      - traefik.http.routers.mcp-sudoc.tls.certresolver=le
+      - traefik.http.services.mcp-sudoc.loadbalancer.server.port=8012
+```
+
+Clients then use `https://sudoc.example.org/mcp` with the key as a header, e.g.
+`claude mcp add --transport http sudoc-sru https://sudoc.example.org/mcp --header "Authorization: Bearer <key>"`,
+or `"headers": {"Authorization": "Bearer <key>"}` next to `"url"` in an `mcp.json`.
+
 ---
 
 ## Option 2 — Zero-install (stdio only)
@@ -281,6 +310,7 @@ Restart Claude Desktop after saving; tools appear under the plug icon.
 | `--backoff-factor` | `2.0` | Backoff multiplier. |
 | `--jitter-max` | `0.25` | Max random jitter per retry in seconds. |
 | `--trace` | off | Include an HTTP trace log in every tool response. |
+| `MCP_API_KEY` (env) | — | When set, every HTTP request must carry `Authorization: Bearer <key>` (or `X-API-Key: <key>`); others get a 401. No effect on stdio. |
 
 See full reference: `uv run mcp_server.py --help`.
 

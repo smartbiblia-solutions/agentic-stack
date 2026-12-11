@@ -24,6 +24,7 @@ services:
       MCP_PORT: "8012"
       MCP_TRANSPORT: http
       MCP_STATELESS: ${MCP_STATELESS:-false}
+      MCP_API_KEY: ${MCP_API_KEY:-}
     ports:
       - "8012:8012"
     restart: unless-stopped
@@ -89,6 +90,7 @@ services:
       MCP_PORT: "8017"
       MCP_TRANSPORT: http
       MCP_STATELESS: ${MCP_STATELESS:-false}
+      MCP_API_KEY: ${MCP_API_KEY:-}
     ports:
       - "8017:8017"
     restart: unless-stopped
