@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     MCP_HOST=0.0.0.0 \
-    MCP_PORT=8017 \
+    MCP_PORT=8000 \
     MCP_TRANSPORT=http \
     MCP_STATELESS=false
 
@@ -19,7 +19,7 @@ WORKDIR /app
 COPY mcp_server.py etablissements.json /app/
 USER mcp
 
-EXPOSE 8017
+EXPOSE 8000
 
 # Optional: set MCP_API_KEY to require `Authorization: Bearer <key>` on every request.
 ENTRYPOINT ["python", "/app/mcp_server.py"]
