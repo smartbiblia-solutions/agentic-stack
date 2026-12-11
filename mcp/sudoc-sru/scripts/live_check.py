@@ -5,7 +5,8 @@ The offline tests (tests/) replay hand-built responses; this script checks the
 assumptions they encode against www.sudoc.abes.fr and www.sudoc.fr: UNIMARC
 zones (029 NNT, 214, 328, $4 role codes), sort keys, diagnostics, encoding.
 
-  uv run --with 'fastmcp>=3.4,<4' --with httpx python mcp/sudoc-sru/scripts/live_check.py
+  # depuis la racine du dépôt (Windows : mcp\\sudoc-sru\\scripts\\live_check.py)
+  uv run --with "fastmcp>=3.4,<4" --with httpx python mcp/sudoc-sru/scripts/live_check.py
 """
 from __future__ import annotations
 
@@ -13,6 +14,10 @@ import importlib.util
 import pathlib
 import sys
 import traceback
+
+# Consoles Windows (cp1252) : les accents et tirets du rapport passeraient mal.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 sys.argv = [sys.argv[0], "--transport", "stdio"]
 spec = importlib.util.spec_from_file_location(

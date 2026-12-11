@@ -58,7 +58,7 @@ Markdown renderers and the UI.
 ## Run it
 
 ```bash
-uv run --with 'gradio[mcp]>=6,<7' --with httpx app.py
+uv run --with "gradio[mcp]>=6,<7" --with httpx app.py
 # http://localhost:7860
 ```
 
@@ -77,6 +77,11 @@ curl -s localhost:7860/gradio_api/mcp/schema | python3 -m json.tool
 
 The Abes SRU service needs no credential, but it is a shared public endpoint:
 every visitor's click is attributed to whoever deployed this Space.
+
+If every search fails on the Space while the SRU URLs open in a browser, the
+Abes servers are not answering Hugging Face's network: add an `HTTPS_PROXY`
+secret pointing at a relay that reaches them (httpx reads it), or run the app
+elsewhere.
 
 ## Deploy
 
