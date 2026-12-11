@@ -1,6 +1,6 @@
 """Offline tests of the sudoc-sru server: SRU responses are replayed from fixtures/.
 
-    uv run --with 'fastmcp>=3.4,<4' --with httpx --with pytest pytest mcp/sudoc-sru/tests -q
+    uv run --with "fastmcp>=3.4,<4" --with httpx --with pytest pytest mcp/sudoc-sru/tests -q
 """
 from __future__ import annotations
 

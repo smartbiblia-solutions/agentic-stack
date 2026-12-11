@@ -314,6 +314,17 @@ curl -i http://localhost:8012/sse    # sse
   a single SRU request; page through long result lists with `start`.
 - **`scan_index` returns no terms** — the index key is checked against the
   list of Sudoc indexes; an unknown key is reported in `error`.
+- **Every call fails with a connection error or timeout from a hosted
+  deployment** (Hugging Face Space, Modal, a cloud container) while the same SRU
+  URL opens in a browser — the Abes servers do not answer that host's network.
+  Run the server from a network that reaches them (a workstation, an
+  institutional server), or route it through a relay: `httpx` honours
+  `HTTPS_PROXY` / `HTTP_PROXY`, so setting that variable (a Space secret, a
+  Modal secret) is enough. The server sends its own `User-Agent`
+  (`sudoc-sru-mcp/1.0`), not the default one of the HTTP library.
+- **Windows `cmd`: "Le fichier spécifié est introuvable"** — in `cmd.exe`,
+  single quotes do not quote, so `<` and `>` in `'fastmcp>=3.4,<4'` become
+  redirections. Use double quotes, as in the commands of this README.
 - **First run is slow** — `uv` is resolving and caching dependencies; subsequent
   runs start in under a second.
 
@@ -333,11 +344,11 @@ PPNs). The Modal copy is generated the same way.
 python3 mcp/sudoc-sru/scripts/sync_copies.py
 
 # offline tests — SRU responses replayed from tests/fixtures/
-uv run --with 'fastmcp>=3.4,<4' --with httpx --with pytest pytest mcp/sudoc-sru/tests -q
+uv run --with "fastmcp>=3.4,<4" --with httpx --with pytest pytest mcp/sudoc-sru/tests -q
 
 # live checks against www.sudoc.abes.fr and www.sudoc.fr (UNIMARC zones, sort keys,
 # diagnostics, encoding, holdings)
-uv run --with 'fastmcp>=3.4,<4' --with httpx python mcp/sudoc-sru/scripts/live_check.py
+uv run --with "fastmcp>=3.4,<4" --with httpx python mcp/sudoc-sru/scripts/live_check.py
 ```
 
 ---

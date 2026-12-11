@@ -280,7 +280,13 @@ def make_mcp_server():
 
     # Un seul client poolé pour le processus : httpx.get() reconstruirait le pool —
     # et rejouerait la poignée de main TLS — à chaque appel.
-    HTTP = httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=True)
+    # User-Agent explicite : certains pare-feu applicatifs rejettent l'agent par défaut
+    # des bibliothèques HTTP. httpx lit HTTPS_PROXY / HTTP_PROXY dans l'environnement
+    # (trust_env) : c'est le moyen de faire passer les appels par un relais quand
+    # l'hébergeur (Hugging Face, Modal, cloud) n'atteint pas les serveurs de l'Abes.
+    USER_AGENT = "sudoc-sru-mcp/1.0 (+https://github.com/smartbiblia-solutions/agentic-stack)"
+    HTTP = httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=True,
+                        headers={"User-Agent": USER_AGENT})
 
     def _backoff_sleep(attempt: int) -> float:
         """Délai exponentiel avec gigue aléatoire."""

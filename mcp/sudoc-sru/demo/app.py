@@ -11,7 +11,7 @@ plain `str` (comma-separated) rather than `str | list[str]`, which Gradio's MCP
 schema renders poorly.
 
 Local run:
-    uv run --with 'gradio[mcp]>=6,<7' --with httpx app.py
+    uv run --with "gradio[mcp]>=6,<7" --with httpx app.py
 
 Environment:
     GRADIO_SERVER_NAME   bind address (default 0.0.0.0)
