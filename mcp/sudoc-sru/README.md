@@ -13,10 +13,11 @@ resources, with holdings from all French universities.
 
 | Tool | Purpose |
 |---|---|
-| `search_sudoc` | Index-based search (title, abstract, RAMEAU subject, author, thesis note, identifiers…) with filters on document type, language, country and publication years. Pages of up to 50 compact records; `next_start` gives the next page. |
+| `search_sudoc` | Index-based search (title, abstract, RAMEAU subject, author, thesis note, identifiers…) with filters on document type, language, country and publication years. Sort by relevance, date, title or author; optional grouping of the editions of one work. Pages of up to 50 compact records; `next_start` gives the next page. |
 | `lookup_by_ppn` | Full record(s) by PPN (Pica Production Number — the Sudoc record identifier), up to 50 PPNs per call: whole abstract, notes, physical description. |
 | `lookup_by_isbn` | Records for an ISBN, searched under both its ISBN-10 and ISBN-13 forms (hyphens optional). |
 | `count_records` | Count results for a query, with the same filters as `search_sudoc` — to size a corpus or calibrate a query before reading it. |
+| `get_holdings` | Libraries holding a document (short name and RCR), by PPN, through the Abes `multiwhere` service. |
 | `scan_index` | Browse an index alphabetically from a given term, with record counts — to find the exact form a phrase index (`per`, `org`, `vma`…) requires. |
 
 Each record is compact — empty fields are omitted — and carries: `ppn`, `url`,
@@ -60,6 +61,8 @@ Once the server is connected, these are the kinds of request it answers:
 - *"I'm not sure how this author's name is normalised — browse the author index around 'Peroni'."* → `scan_index`, then `search_sudoc` with the exact heading
 - *"List the theses defended on this subject since 2015, with their advisors."* → `search_sudoc` with `doc_type="these"` and `year_from=2015`
 - *"Check these 12 PPNs from my bibliography."* → `lookup_by_ppn` with a list
+- *"The most recent books on open science, one line per work rather than per edition."* → `search_sudoc` with `sort="date_desc"` and `group_editions=true`
+- *"Which university libraries hold this book?"* → `get_holdings`
 
 ---
 
@@ -318,13 +321,24 @@ curl -i http://localhost:8012/sse    # sse
 
 ## Browser demo / Hugging Face Space
 
-[`demo/`](demo/) holds a **standalone** Gradio app that re-implements **every**
-tool of `mcp_server.py` — `search_sudoc`, `lookup_by_ppn`, `lookup_by_isbn`,
-`count_records` and `scan_index` — against the same upstream and wraps them in a
-browser UI. It still has the record format and arguments of the server as they
-were before the review of December 2026 (no abstract, single-PPN lookup, `year_exact`…)
-and has to be brought in line. The Modal copy, by contrast, is generated:
-`python3 scripts/sync_copies.py` after every change to `mcp_server.py`.
+[`demo/`](demo/) holds a Gradio app, deployable as a Hugging Face Space, that
+serves the same six tools: it imports `demo/sudoc_core.py`, generated from
+`mcp_server.py`, and only adds the browser UI and tighter caps (10 results, 10
+PPNs). The Modal copy is generated the same way.
+
+## Development
+
+```bash
+# after any change to mcp_server.py: regenerate demo/sudoc_core.py and the Modal copy
+python3 mcp/sudoc-sru/scripts/sync_copies.py
+
+# offline tests — SRU responses replayed from tests/fixtures/
+uv run --with 'fastmcp>=3.4,<4' --with httpx --with pytest pytest mcp/sudoc-sru/tests -q
+
+# live checks against www.sudoc.abes.fr and www.sudoc.fr (UNIMARC zones, sort keys,
+# diagnostics, encoding, holdings)
+uv run --with 'fastmcp>=3.4,<4' --with httpx python mcp/sudoc-sru/scripts/live_check.py
+```
 
 ---
 

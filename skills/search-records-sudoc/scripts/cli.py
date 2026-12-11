@@ -242,10 +242,12 @@ def _format_record(record: ET.Element) -> dict:
       215 $a     → physical description
       300 $a     → general notes
       320 $a     → bibliographic notes
-      328 $b $d $e $f → thesis note (type, discipline, institution, year)
+      328 $b $c $e $d → thesis note (type, discipline, institution, year)
+      330 $a     → abstract
+      029 $b     → national thesis number (NNT)
       410 $t     → series title
       500 $a $m  → uniform title (for translations etc.)
-      600–686    → subject headings (VMA/MSU equivalent)
+      600–608    → subject headings (heading subfields only, no $2/$3 codes)
       700 $a $b  → primary personal author (lastname, firstname)
       701 $a $b  → additional personal authors
       710 $a     → primary corporate author
@@ -315,9 +317,9 @@ def _format_record(record: ET.Element) -> dict:
     for df in record.iter():
         if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") == "328":
             t_type  = _first_subfield_in_df(df, "b")
-            t_disc  = _first_subfield_in_df(df, "d")
+            t_disc  = _first_subfield_in_df(df, "c")
             t_inst  = _first_subfield_in_df(df, "e")
-            t_year  = _first_subfield_in_df(df, "f")
+            t_year  = _first_subfield_in_df(df, "d")
             thesis = {
                 "type":        t_type,
                 "discipline":  t_disc,
@@ -326,19 +328,26 @@ def _format_record(record: ET.Element) -> dict:
             }
             break  # take only the first 328
 
-    # ── Subject headings (600-686) ────────────────────────────────────────────
+    # ── Subject headings (600-608) ────────────────────────────────────────────
+    # Heading subfields only: $3 (authority PPN), $2 (vocabulary code) and the
+    # other control subfields are not part of the heading. 675/676/686 are
+    # classification numbers, not subjects.
     subjects: list[str] = []
-    subject_tags = {str(t) for t in range(600, 687)}
+    subject_tags = {"600", "601", "602", "604", "605", "606", "607", "608"}
     for df in record.iter():
         if df.tag.split("}", 1)[-1] == "datafield" and df.get("tag") in subject_tags:
             parts = []
             for sf in df:
-                if sf.tag.split("}", 1)[-1] == "subfield":
+                if sf.tag.split("}", 1)[-1] == "subfield" and sf.get("code") in set("abcdfjtxyz"):
                     v = (sf.text or "").strip()
                     if v:
                         parts.append(v)
             if parts:
                 subjects.append(" -- ".join(parts))
+
+    # ── Abstract (330) and national thesis number (029 $b) ───────────────────
+    abstracts = _subfields(record, "330", "a")
+    nnt = _first_subfield(record, "029", "b")
 
     # ── URLs (856 $u) ─────────────────────────────────────────────────────────
     urls = _subfields(record, "856", "u")
@@ -372,6 +381,8 @@ def _format_record(record: ET.Element) -> dict:
         "isbn": isbn,
         "issn": issn,
         "thesis": thesis,
+        "nnt": nnt,
+        "abstract": "\n\n".join(abstracts) if abstracts else None,
         "subjects": subjects,
         "series": series,
         "physical_desc": physical_desc,

@@ -61,6 +61,7 @@ def make_mcp_server():
     environment-based, so a `modal.Secret` configures this deployment the way
     `.env` configures the container.
     """
+    import json
     import random
     import re
     import time
@@ -256,9 +257,22 @@ def make_mcp_server():
         full = q if not limitations else q + " and " + " and ".join(limitations)
         return full, None, notes
 
-    def _search_url(query: str, *, start: int = 1, maximum: int = 10) -> str:
-        return (f"{SRU_BASE_URL}?operation=searchRetrieve&version=1.1&recordSchema=unimarc"
-                f"&maximumRecords={maximum}&startRecord={start}&query={_encode(query)}")
+    # Clés de tri annoncées par l'opération explain du SRU Sudoc (sortkeyInfo), au format
+    # SRU 1.1 « clé,schéma,ascendant(1/0),casse,valeur manquante ».
+    SORT_KEYS = {
+        "relevance": "RLV,pica,0,,",
+        "date_desc": "YOP,pica,0,,",
+        "date_asc": "YOP,pica,1,,",
+        "title": "title,dc,1,,",
+        "author": "creator,dc,1,,",
+    }
+
+    def _search_url(query: str, *, start: int = 1, maximum: int = 10, sort: str | None = None) -> str:
+        url = (f"{SRU_BASE_URL}?operation=searchRetrieve&version=1.1&recordSchema=unimarc"
+               f"&maximumRecords={maximum}&startRecord={start}&query={_encode(query)}")
+        if sort:
+            url += "&sortKeys=" + urllib.parse.quote(SORT_KEYS[sort], safe="")
+        return url
 
     # ══════════════════════════════════════════════════════════════════════════════
     # SECTION : HTTP layer — retry / backoff (synchrone, httpx)
@@ -281,14 +295,8 @@ def make_mcp_server():
     class SruError(Exception):
         """Échec d'un appel SRU, avec un message lisible par un agent."""
 
-    def _get_xml(url: str, trace: list[dict] | None) -> ET.Element:
-        """
-        GET avec retry exponentiel ; renvoie la racine XML.
-
-        Retriés : 429, 5xx, timeouts et erreurs de connexion. Les diagnostics SRU
-        (renvoyés en HTTP 200 dans <diag:diagnostics>) sont convertis en SruError,
-        pour qu'une requête mal formée ne passe pas pour un résultat vide.
-        """
+    def _fetch(url: str, trace: list[dict] | None, service: str = "Sudoc SRU") -> bytes:
+        """GET avec retry exponentiel (429, 5xx, timeouts, erreurs de connexion) ; renvoie le corps."""
         started = time.perf_counter()
         last = ""
         for attempt in range(MAX_RETRIES):
@@ -304,28 +312,36 @@ def make_mcp_server():
                 if attempt < MAX_RETRIES - 1:
                     time.sleep(_backoff_sleep(attempt))
                     continue
-                raise SruError(f"Sudoc SRU injoignable après {MAX_RETRIES} tentatives ({last}).") from e
+                raise SruError(f"{service} injoignable après {MAX_RETRIES} tentatives ({last}).") from e
             if trace is not None:
                 trace.append({"event": "http_response", "status_code": resp.status_code,
                               "elapsed_ms": int((time.perf_counter() - t0) * 1000)})
             if resp.status_code == 200:
-                try:
-                    root = ET.fromstring(resp.content)
-                except ET.ParseError as e:
-                    raise SruError(f"Réponse SRU illisible (XML invalide) : {e}") from e
                 if trace is not None:
                     trace.append({"event": "http_success",
                                   "total_elapsed_ms": int((time.perf_counter() - started) * 1000)})
-                diags = _diagnostics(root)
-                if diags:
-                    raise SruError("Le Sudoc a refusé la requête : " + " ; ".join(diags))
-                return root
+                return resp.content
             last = f"HTTP {resp.status_code}"
             if _should_retry(resp.status_code) and attempt < MAX_RETRIES - 1:
                 time.sleep(_backoff_sleep(attempt))
                 continue
-            raise SruError(f"Sudoc SRU : {last} sur {url}")
-        raise SruError(f"Sudoc SRU : échec après {MAX_RETRIES} tentatives ({last}).")
+            raise SruError(f"{service} : {last} sur {url}")
+        raise SruError(f"{service} : échec après {MAX_RETRIES} tentatives ({last}).")
+
+    def _get_xml(url: str, trace: list[dict] | None) -> ET.Element:
+        """
+        Réponse SRU parsée. Les diagnostics SRU, renvoyés en HTTP 200 dans
+        <diag:diagnostics>, deviennent une SruError quand la réponse ne contient
+        aucune notice : une requête mal formée ne passe pas pour un résultat vide.
+        """
+        try:
+            root = ET.fromstring(_fetch(url, trace))
+        except ET.ParseError as e:
+            raise SruError(f"Réponse SRU illisible (XML invalide) : {e}") from e
+        diags = _diagnostics(root)
+        if diags and _total(root) == 0:
+            raise SruError("Le Sudoc a refusé la requête : " + " ; ".join(diags))
+        return root
 
     # Diagnostics SRU 1.1 fréquents (liste LOC), traduits pour l'agent.
     _DIAG_HINTS = {
@@ -339,9 +355,16 @@ def make_mcp_server():
 
     def _diagnostics(root: ET.Element) -> list[str]:
         out = []
-        for d in root.iter(f"{DIAG}diagnostic"):
+        # Forme standard <diag:diagnostics><diag:diagnostic><diag:uri>… ; le guide Abes
+        # montre aussi <diag:diagnostics><diag:uri>… sans élément intermédiaire.
+        blocks = list(root.iter(f"{DIAG}diagnostic")) + [
+            d for d in root.iter(f"{DIAG}diagnostics") if d.find(f"{DIAG}uri") is not None]
+        for d in blocks:
             uri = (d.findtext(f"{DIAG}uri") or "").strip()
             code = uri.rsplit("/", 1)[-1]
+            if uri.endswith("/1/0"):
+                # Le guide montre ce diagnostic « 0 » dans une réponse réussie : ce n'est pas une erreur.
+                continue
             details = (d.findtext(f"{DIAG}details") or "").strip()
             message = (d.findtext(f"{DIAG}message") or "").strip()
             text = message or _DIAG_HINTS.get(code, "")
@@ -635,6 +658,44 @@ def make_mcp_server():
     # SECTION : aide en cas de zéro résultat
     # ══════════════════════════════════════════════════════════════════════════════
 
+    # ══════════════════════════════════════════════════════════════════════════════
+    # SECTION : regroupement des éditions
+    # ══════════════════════════════════════════════════════════════════════════════
+
+    def _work_key(rec: dict) -> tuple[str, str]:
+        """Clé d'œuvre : début du titre propre et nom du premier auteur, normalisés."""
+        title = (rec.get("title") or "").split(" : ")[0].split(". ")[0]
+        title = re.sub(r"[^a-z0-9 ]", " ", _strip_accents(title).lower())
+        title = " ".join(title.split()[:8])
+        people = rec.get("authors") or rec.get("organizations") or []
+        author = _strip_accents(people[0]["name"].split(",")[0]).lower() if people else ""
+        return title, author
+
+    def _group_editions(records: list[dict]) -> list[dict]:
+        """
+        Regroupe dans une page les notices d'une même œuvre (même titre propre, même
+        premier auteur) : imprimé et électronique, rééditions, réimpressions. La
+        première notice reste ; les autres sont résumées dans `other_editions`.
+        Les thèses ne sont jamais regroupées avec autre chose qu'une thèse.
+        """
+        groups: dict[tuple, dict] = {}
+        out: list[dict] = []
+        for rec in records:
+            title, author = _work_key(rec)
+            if not title:
+                out.append(rec)
+                continue
+            key = (title, author, rec.get("doc_type") == "thèse")
+            head = groups.get(key)
+            if head is None:
+                groups[key] = rec
+                out.append(rec)
+            else:
+                head.setdefault("other_editions", []).append(_compact({
+                    "ppn": rec.get("ppn"), "doc_type": rec.get("doc_type"),
+                    "year": rec.get("year"), "publisher": rec.get("publisher")}))
+        return out
+
     def _strip_accents(s: str) -> str:
         return "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.combining(c))
 
@@ -678,7 +739,10 @@ def make_mcp_server():
             "affiner si des milliers) ; 2) search_sudoc pour lire les notices, page par page "
             "avec `start` ; 3) lookup_by_ppn pour la notice complète (résumé entier, notes) ; "
             "4) scan_index quand un nom de personne, de collectivité ou une vedette RAMEAU "
-            "doit être écrit sous sa forme exacte. Écrire les termes sans accents. "
+            "doit être écrit sous sa forme exacte ; 5) get_holdings pour savoir quelles "
+            "bibliothèques possèdent un document. Écrire les termes sans accents. "
+            "`sort=\"date_desc\"` donne les plus récents d'abord ; `group_editions=true` "
+            "regroupe les éditions d'une même œuvre. "
             "Les notices de thèse donnent un NNT et un lien theses.fr ; les personnes et "
             "collectivités ont un PPN IdRef (`idref`)."
         ),
@@ -725,6 +789,8 @@ def make_mcp_server():
         country: str | None = None,
         year_from: int | None = None,
         year_to: int | None = None,
+        sort: str | None = None,
+        group_editions: bool = False,
     ) -> dict:
         """
         Recherche des notices dans le catalogue Sudoc (livres, thèses, périodiques,
@@ -774,6 +840,12 @@ def make_mcp_server():
             year_from: Année de publication minimale, incluse.
             year_to: Année de publication maximale, incluse (égale à year_from pour
                 une seule année).
+            sort: Ordre des résultats : "relevance" (pertinence), "date_desc" (plus
+                récents d'abord), "date_asc", "title", "author". Sans valeur : ordre
+                par défaut du catalogue.
+            group_editions: true pour regrouper, dans la page, les notices d'une même
+                œuvre (imprimé et électronique, rééditions) : la première reste, les
+                autres sont listées dans son champ `other_editions`.
         """
         trace: list[dict] | None = [] if TRACE_DEFAULT else None
         full_query, err, notes = _build_query(
@@ -781,24 +853,34 @@ def make_mcp_server():
             year_from=year_from, year_to=year_to)
         if err:
             return _envelope("search_sudoc", error=err, query_used=query)
+        sort = (sort or "").strip().lower() or None
+        if sort and sort not in SORT_KEYS:
+            return _envelope("search_sudoc", query_used=full_query, error=(
+                f"sort inconnu : '{sort}'. Valeurs : {', '.join(SORT_KEYS)}."))
         size = max(1, min(int(max_results), MAX_PAGE))
         start = max(1, int(start))
         try:
-            root = _get_xml(_search_url(full_query, start=start, maximum=size), trace)
+            root = _get_xml(_search_url(full_query, start=start, maximum=size, sort=sort), trace)
         except SruError as e:
             return _envelope("search_sudoc", error=str(e), query_used=full_query, trace=trace)
         total = _total(root)
         records = _records(root)
+        fetched = len(records)
+        if group_editions and records:
+            records = _group_editions(records)
+            if len(records) < fetched:
+                notes.append(f"{fetched - len(records)} notice(s) regroupée(s) avec une autre "
+                             "édition de la même œuvre (champ other_editions).")
         hint = None
         if total == 0:
             hint = _zero_hint(query, _filtered(doc_type, language, country, year_from, year_to))
         elif not records and start > total:
             hint = f"start ({start}) dépasse le nombre de résultats ({total})."
-        nxt = start + len(records)
+        nxt = start + fetched
         return _envelope(
             "search_sudoc", records, total_found=total,
             query_used=full_query,
-            next_start=nxt if records and nxt <= total else None,
+            next_start=nxt if fetched and nxt <= total else None,
             notes=notes, hint=hint, trace=trace,
         )
 
@@ -942,7 +1024,68 @@ def make_mcp_server():
             trace=trace,
         )
 
-    # ── Tool 5 : scan_index ───────────────────────────────────────────────────────
+    # ── Tool 5 : get_holdings ─────────────────────────────────────────────────────
+
+    MULTIWHERE_URL = "https://www.sudoc.fr/services/multiwhere/"
+    HOLDINGS_CAP = 30   # bibliothèques détaillées par PPN
+
+    def _as_list(x: Any) -> list:
+        return x if isinstance(x, list) else ([] if x is None else [x])
+
+    @mcp.tool
+    def get_holdings(ppn: str | list[str]) -> dict:
+        """
+        Bibliothèques qui possèdent un document (localisations Sudoc), par PPN : nom
+        court et numéro RCR de chaque bibliothèque, via le service multiwhere de l'Abes.
+        Utile pour dire où consulter ou emprunter un ouvrage, ou mesurer sa diffusion
+        (nombre de bibliothèques). Un RCR se réutilise dans search_sudoc avec l'index
+        `rbc` (ex. `rbc=751052105 and msu=...`) pour se limiter au fonds d'une
+        bibliothèque. Les ressources en ligne n'ont souvent pas de localisation.
+
+        Args:
+            ppn: Un PPN ou une liste de PPN (50 au plus), ex. "070685045".
+        """
+        trace: list[dict] | None = [] if TRACE_DEFAULT else None
+        raw = ppn if isinstance(ppn, list) else re.split(r"[\s,;]+", ppn or "")
+        wanted = _dedupe([p.strip().upper() for p in raw if p and p.strip()])
+        bad = [p for p in wanted if not _PPN.match(p)]
+        if not wanted or bad:
+            return _envelope("get_holdings", error=(
+                f"PPN invalide(s) : {', '.join(bad) or '(aucun)'}. Un PPN fait 9 caractères : "
+                "8 chiffres puis un chiffre ou X."))
+        if len(wanted) > MAX_PPN_BATCH:
+            return _envelope("get_holdings", error=f"{len(wanted)} PPN : {MAX_PPN_BATCH} au plus par appel.")
+        url = MULTIWHERE_URL + ",".join(wanted) + "&format=text/json"
+        try:
+            data = json.loads(_fetch(url, trace, service="Service multiwhere"))
+        except SruError as e:
+            return _envelope("get_holdings", error=str(e), trace=trace)
+        except ValueError as e:
+            return _envelope("get_holdings", error=f"Réponse multiwhere illisible : {e}", trace=trace)
+        sudoc = (data.get("sudoc") or {}) if isinstance(data, dict) else {}
+        by_ppn: dict[str, dict] = {}
+        for q in _as_list(sudoc.get("query")):
+            if not isinstance(q, dict):
+                continue
+            libs = _as_list((q.get("result") or {}).get("library"))
+            libraries = [_compact({"rcr": lib.get("rcr"), "name": lib.get("shortname")})
+                         for lib in libs if isinstance(lib, dict)]
+            key = str(q.get("ppn") or "").upper()
+            by_ppn[key] = _compact({
+                "ppn": key, "libraries_count": len(libraries),
+                "libraries": libraries[:HOLDINGS_CAP],
+                "truncated": len(libraries) > HOLDINGS_CAP or None,
+            })
+        results = [by_ppn.get(p) or {"ppn": p, "libraries_count": 0} for p in wanted]
+        found = [r for r in results if r["libraries_count"]]
+        return _envelope(
+            "get_holdings", results, total_found=len(found),
+            error=None if found else "Aucune localisation pour ce(s) PPN (PPN inconnu, ou ressource "
+                                     "sans exemplaire signalé, fréquent pour les ressources en ligne).",
+            trace=trace,
+        )
+
+    # ── Tool 6 : scan_index ───────────────────────────────────────────────────────
 
     @mcp.tool
     def scan_index(

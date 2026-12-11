@@ -11,7 +11,7 @@ as a Hugging Face Space.
 | Server | Port | Key required | What it exposes |
 |---|---|---|---|
 | [`openalex`](./openalex/) | 8011 | recommended | ~250M scholarly works: keyword search, DOI resolution, citing works, topic classification |
-| [`sudoc-sru`](./sudoc-sru/) | 8012 | no | French union catalogue (SRU/UNIMARC): search, PPN and ISBN lookup, record counts, index scan |
+| [`sudoc-sru`](./sudoc-sru/) | 8012 | no | French union catalogue (SRU/UNIMARC): search with sort and edition grouping, PPN and ISBN lookup, record counts, holdings, index scan |
 | [`hal`](./hal/) | 8016 | no | HAL, the French national open repository (Solr): scoped search over collections and portals, facets, AuréHAL referentials |
 | [`primo`](./primo/) | 8013 | **yes** | An institutional Primo (Ex Libris) discovery layer: catalogue search and record retrieval |
 | [`recherche-data-gouv`](./recherche-data-gouv/) | 8014 | no | French national research data repository (Dataverse): dataset and collection search, collection and dataset retrieval, file listings, usage metrics, metadata blocks |
@@ -53,7 +53,7 @@ and troubleshooting.
 `get_citing_works`, `classify_text`
 
 **`sudoc-sru`** — `search_sudoc`, `lookup_by_ppn`, `lookup_by_isbn`,
-`count_records`, `scan_index`
+`count_records`, `get_holdings`, `scan_index`
 
 **`hal`** — `search_hal`, `list_portals`, `lookup_reference`
 
@@ -114,6 +114,9 @@ tool's *surface*, and only where a browser form justifies it: tighter result cap
 than canonical, and the odd argument no form can express. Every narrowing is
 stated in the tool docstring and in `demo/README.md`. Change one, change the
 other.
+`theses-fr` and `sudoc-sru` are the exception: their demo imports a core module
+generated from `mcp_server.py` (with their Modal copy) by
+`scripts/sync_copies.py`, so only the Gradio layer is written by hand.
 
 Each `demo/` is a deployable Hugging Face Space as it stands (`git subtree push
 --prefix=mcp/<server>/demo space main`); see the folder's README. The demo MCP
