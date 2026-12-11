@@ -191,6 +191,28 @@ def test_per_comma_normalized(srv, query, expected):
     assert err is None and full == expected
 
 
+@pytest.mark.parametrize("query,expected", [
+    ("vma=intelligence artificielle", 'vma="intelligence artificielle*"'),
+    ("vma=intelligence artificielle* and mti=bibliotheques",
+     'vma="intelligence artificielle*" and mti=bibliotheques'),
+    ("mti=x or (org=telecom paris)", 'mti=x or (org="telecom paris*")'),
+    ("per=de gaulle, charles", 'per="de gaulle,charles*"'),
+    ('vma="intelligence artificielle"', 'vma="intelligence artificielle"'),
+    ("vma=intelligence", "vma=intelligence"),
+    ("per=bloch isabelle", "per=bloch isabelle"),
+    ("mti=intelligence artificielle", "mti=intelligence artificielle"),
+])
+def test_phrase_values_quoted(srv, query, expected):
+    full, err, _ = srv._build_query(query)
+    assert err is None and full == expected
+
+
+def test_title_sort_mark_and_marc8_diacritic(srv):
+    assert srv._clean_title("L'@\u0301etranger") == "L'étranger"
+    assert srv._clean_title("Le\x88 @Proces") == "Le Proces"
+    assert srv._clean_title("e\u0301te\u0301") == "été"
+
+
 def test_zero_results_hint(srv, replay):
     replay(sru(0))
     out = srv.search_sudoc('vma="Bibliothèques numériques" and mti=a b c d', doc_type="y")
@@ -267,6 +289,8 @@ def test_scan(srv, replay):
     assert "scanClause=per%3Deco%2Cu" in calls[-1] and "maximumTerms=100" in calls[-1]
     assert out["results"] == [{"term": "eco, umberto", "count": 812}]
     assert "inconnu" in srv.scan_index("xyz", "a")["error"]
+    srv.scan_index("vma", "intelligence artificielle")
+    assert "scanClause=vma%3D%22intelligence%20artificielle%22" in calls[-1]
 
 
 def test_tool_list(srv):
